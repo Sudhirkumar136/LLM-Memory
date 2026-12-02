@@ -57,7 +57,9 @@ def settings():
     workspaces = list(dict.fromkeys(split_paths(os.environ.get("MEMORY_WORKSPACES", ""))
                                     + split_paths(os.environ.get("MEMORY_WORKSPACE", ""))))
     # Every engine command started from here resolves projects from these variables.
-    os.environ["MEMORY_WORKSPACES"] = ",".join(workspaces)
+    # An explicit project list restricts memory to those projects, so the workspaces
+    # (still mounted and checked) are not passed on.
+    os.environ["MEMORY_WORKSPACES"] = "" if projects else ",".join(workspaces)
     os.environ["MEMORY_PROJECTS"] = ",".join(projects)
     return {
         "projects": projects,
@@ -154,7 +156,7 @@ def watcher_command(config):
 
 
 def supervise(config):
-    folders = config["projects"] + config["workspaces"]
+    folders = config["projects"] or config["workspaces"]
     if not folders:
         sys.exit("set WORKSPACE_DIRS (or MEMORY_PROJECTS) to the folders to remember")
     for folder in folders:
@@ -180,7 +182,7 @@ def supervise(config):
     signal.signal(signal.SIGINT, stop)
 
     mode = "rules + Ollama" if config["ollama"] else "rules only"
-    for workspace in config["workspaces"]:
+    for workspace in [] if config["projects"] else config["workspaces"]:
         log(f"workspace {workspace}: each git repository or top-level folder is a project")
     for project in config["projects"]:
         log(f"project {project}")

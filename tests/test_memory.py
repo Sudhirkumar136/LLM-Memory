@@ -184,6 +184,28 @@ class MemoryTest(unittest.TestCase):
         self.assertGreater(self.capture(), 0)
         self.assertEqual(len(self.store.search(str(self.project), "WAL")), 1)
 
+    def test_explicit_projects_restrict_capture(self):
+        (self.project / "sub").mkdir()
+        self.path.write_bytes(claude(self.project / "sub", "Decision: kept")
+                              + claude(self.other, "Decision: dropped"))
+        os.environ["MEMORY_PROJECTS"] = str(self.project)
+        scope = Scope.from_env()
+        while self.capture(scope=scope):
+            pass
+        self.assertEqual(len(self.store.search(str(self.project), "kept")), 1)
+        self.assertEqual(self.store.search(str(self.other), "dropped"), [])
+
+    def test_entrypoint_drops_workspaces_when_projects_are_listed(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "docker"))
+        import entrypoint
+        os.environ.update(MEMORY_PROJECTS=str(self.project), MEMORY_WORKSPACES=str(self.root))
+        config = entrypoint.settings()
+        self.assertEqual(os.environ["MEMORY_WORKSPACES"], "")
+        self.assertEqual(config["workspaces"], [str(self.root)])
+        os.environ.update(MEMORY_PROJECTS="auto", MEMORY_WORKSPACES=str(self.root))
+        entrypoint.settings()
+        self.assertEqual(os.environ["MEMORY_WORKSPACES"], str(self.root))
+
     def test_project_identity(self):
         workspace = self.root / "ws"
         repo = workspace / "app"
