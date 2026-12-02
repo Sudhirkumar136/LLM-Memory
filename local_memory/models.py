@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import difflib
 import re
 import textwrap
 from urllib.parse import urlsplit
@@ -69,15 +70,37 @@ def topic_words(text):
                      if len(word) > 1 and word not in FILLER)
 
 
-def claim(text):
-    """Split a statement into (chosen words, rejected words)."""
+def sides(text):
+    """Split a statement into (chosen text, rejected text)."""
     text = re.sub(r"[`*_>#]+", " ", text.casefold())
     contrast = CONTRAST.search(text)
     if not contrast:
-        return topic_words(text), frozenset()
+        return text, ""
     rest = text[contrast.end():]
     end = CLAUSE_END.search(rest)
-    return topic_words(text[:contrast.start()]), topic_words(rest[:end.start()] if end else rest)
+    return text[:contrast.start()], rest[:end.start()] if end else rest
+
+
+def claim(text):
+    """Split a statement into (chosen words, rejected words)."""
+    chosen, rejected = sides(text)
+    return topic_words(chosen), topic_words(rejected)
+
+
+def ordered_words(text):
+    return [word for word in re.findall(r"[a-z0-9]+", text)
+            if len(word) > 1 and word not in FILLER]
+
+
+def _in_order(first, second):
+    """Share of the shorter choice's words that appear in the same order in the
+    longer one. "Redis for cache, Postgres for jobs" and the reverse share every
+    word but only half of them in order."""
+    a, b = ordered_words(sides(first)[0]), ordered_words(sides(second)[0])
+    if not a or not b:
+        return 0.0
+    blocks = difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks()
+    return sum(block.size for block in blocks) / min(len(a), len(b))
 
 
 def _jaccard(a, b):
@@ -94,12 +117,78 @@ def same_claim(first, second):
         return False
     if rejected_a and _jaccard(rejected_a, rejected_b) < 0.5:
         return False
+    if _in_order(first, second) < 0.75:
+        return False
     if _jaccard(chosen_a, chosen_b) >= 0.6:
         return True
     # A short statement can be a summary of a longer one, but only when both
     # name what they rejected. "Use Postgres" alone is too vague to match.
     smaller, larger = sorted((chosen_a, chosen_b), key=len)
     return bool(rejected_a) and len(smaller) >= 4 and len(smaller & larger) / len(smaller) >= 0.9
+
+
+# A sentence that asks the agent for something is a request, not a memory.
+REQUEST = re.compile(
+    r"(?:please\s+)?(?:(?:can|could|would|will) you|do we|did we|does it|is there|are there"
+    r"|should (?:we|i)|find|choose|pick|compare|recommend|suggest|explain|tell me|show me"
+    r"|quote|answer|summari[sz]e|describe|look up|search|recall|remind me|let me know)\b",
+    re.IGNORECASE,
+)
+# Talk about this memory server describes the tool, not the project.
+MEMORY_TALK = re.compile(r"memory_(?:search|recover)|local[-_]memory", re.IGNORECASE)
+SENTENCE_END = re.compile(r"(?<=[^.][.!?])\s+(?=[\"'(\[`*]?[A-Z])")
+
+
+# A task names work to do. The small model sometimes labels a plain fact a task,
+# so a model task must contain at least one of these words.
+TASK_WORDS = re.compile(
+    r"\b(?:todo|need|needs|must|should|still|next|pending|remaining|later|follow[- ]up|"
+    r"add|fix|implement|write|update|remove|delete|migrate|refactor|test|deploy|finish|"
+    r"complete|create|build|rename|move|document|investigate|support|replace|upgrade|"
+    r"set up|wire|hook up|clean up|ship|release|review|verify|handle)\b", re.IGNORECASE)
+
+
+def is_request(sentence):
+    words = sentence.strip().lstrip("*_>\"'`(- ").strip()
+    return words.endswith("?") or bool(REQUEST.match(words) or MEMORY_TALK.search(words))
+
+
+def statements(line):
+    """Yield the verbatim stretches of a line that are not requests or questions."""
+    start = end = None
+    position = 0
+    for boundary in [*SENTENCE_END.finditer(line), None]:
+        stop = boundary.start() if boundary else len(line)
+        if is_request(line[position:stop]):
+            if start is not None:
+                yield line[start:end]
+            start = None
+        else:
+            start = position if start is None else start
+            end = stop
+        position = boundary.end() if boundary else len(line)
+    if start is not None:
+        yield line[start:end]
+
+
+def chunks(text, width=400):
+    """Split text into pieces of at most width characters at sentence ends, so
+    no excerpt starts or ends mid-sentence. Only a single overlong sentence is
+    cut between words."""
+    pieces, current = [], ""
+    for sentence in SENTENCE_END.split(text):
+        if len(sentence) > width:
+            pieces.extend(filter(None, [current]))
+            current = ""
+            pieces.extend(textwrap.wrap(sentence, width=width, expand_tabs=False,
+                                        replace_whitespace=False, break_on_hyphens=False))
+        elif current and len(current) + 1 + len(sentence) > width:
+            pieces.append(current)
+            current = sentence
+        else:
+            current = f"{current} {sentence}" if current else sentence
+    pieces.extend(filter(None, [current]))
+    return pieces
 
 
 def prose_lines(text):
@@ -198,9 +287,8 @@ class Ollama:
             for line in prose_lines(message["text"]):
                 if MARKER.fullmatch(line):
                     continue
-                spans = textwrap.wrap(line, width=400, expand_tabs=False,
-                                      replace_whitespace=False, break_on_hyphens=False)
-                excerpts.extend((index, span) for span in spans)
+                for statement in statements(line):
+                    excerpts.extend((index, span) for span in chunks(statement))
         if not excerpts:
             return baseline
         payload = {
@@ -264,6 +352,8 @@ class Ollama:
             key = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:60] if isinstance(key, str) else ""
             done = kind == "task_done"
             if done and not key:
+                continue
+            if kind == "task" and not TASK_WORDS.search(excerpt):
                 continue
             kind = "task" if done else kind
             # An explicit marker is the author's own summary of that message, so

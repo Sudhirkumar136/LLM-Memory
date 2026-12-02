@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import ModelError, redact, rules
+from .models import ModelError, prose_lines, redact, rules, same_claim, statements
 from .store import now
 
 LOG = logging.getLogger(__name__)
@@ -108,6 +108,76 @@ def observed_time(value, fallback):
 # A tool call to this memory server. The answer that follows repeats stored
 # memories, so it must not be captured as new ones.
 RECALL = re.compile(r"memory_(?:search|recover)")
+
+
+def next_recall(recall, record, role, text, clean):
+    """Whether the agent is answering from memory after this record."""
+    if clean and role == "user":
+        return False  # a new prompt starts a new turn
+    if not clean and (role != "user" or not text.strip()) and RECALL.search(
+            json.dumps(record, ensure_ascii=False)):
+        return True
+    return recall
+
+
+def recalled_offsets(path, agent):
+    """Byte offset -> text of assistant messages that answer from memory."""
+    offsets, recall, cwd, session = {}, False, "", ""
+    with path.open("rb") as stream:
+        while True:
+            byte_offset = stream.tell()
+            record = read_record(stream)
+            if record is None:
+                return offsets
+            cwd, session, role, text = parse(record, agent, cwd, session)
+            clean = text.strip() if isinstance(text, str) and not CONTROL_TEXT.search(text or "") else ""
+            recall = next_recall(recall, record, role, text or "", clean)
+            if clean and role == "assistant" and recall:
+                offsets[byte_offset] = redact(clean)
+
+
+def tidy(store, apply=True):
+    """Hide stored memories that the current capture rules would not store:
+    repeats within one conversation, answers built from memory, and requests.
+    Rows are hidden (state 'hidden'), not deleted, and manual entries are kept."""
+    rows = store.db.execute(
+        """SELECT id, project, session, kind, key, text, agent, source_session, source, byte_offset
+           FROM memory WHERE state='active' AND agent!='manual' ORDER BY id"""
+    ).fetchall()
+    hidden, kept, recalled = [], {}, {}
+    for row in rows:
+        reason = None
+        source = (row["source"], row["agent"])
+        if source not in recalled:
+            path = Path(row["source"])
+            try:
+                recalled[source] = (recalled_offsets(path, row["agent"])
+                                    if path.is_file() and not path.is_symlink() else {})
+            except OSError:
+                recalled[source] = {}
+        group = (row["project"], row["session"], row["kind"], row["source_session"])
+        answer = recalled[source].get(row["byte_offset"])
+        if answer is not None and not any(
+                " ".join(quote.split()) == row["text"]
+                for _, _, _, quote, _ in rules([{"role": "assistant", "text": answer}])):
+            reason = "answer from memory"
+        elif row["kind"] != "task" and not any(statement for line in prose_lines(row["text"])
+                                               for statement in statements(line)):
+            reason = "request or question"
+        elif row["kind"] != "task" and any(same_claim(earlier["text"], row["text"])
+                                           for earlier in kept.get(group, [])):
+            reason = "repeat in one conversation"
+        if reason:
+            hidden.append({"id": row["id"], "reason": reason, "text": row["text"]})
+        elif row["kind"] != "task":
+            kept.setdefault(group, []).append(row)
+    if apply and hidden:
+        with store.transaction():
+            store.db.executemany("UPDATE memory SET state='hidden' WHERE id=? AND state='active'",
+                                 [(item["id"],) for item in hidden])
+    return hidden
+
+
 ALL_PROJECTS = "*"  # cursor key: one reader per transcript serves every project
 
 
@@ -164,11 +234,7 @@ def ingest(store, path, agent, scope, extract, seen=None):
             if clean and messages and messages[-1]["project"] != project:
                 break  # leave this line for the next batch, which belongs to its project
             offset, cwd, session = stream.tell(), next_cwd, next_session
-            if clean and role == "user":
-                recall = False  # a new prompt starts a new turn
-            elif not clean and (role != "user" or not text.strip()) and RECALL.search(
-                    json.dumps(record, ensure_ascii=False)):
-                recall = True
+            recall = next_recall(recall, record, role, text, clean)
             if clean:
                 messages.append({"role": role, "text": clean[:MAX_TEXT], "offset": byte_offset,
                                  "project": project, "session": f"{agent}:{session}",

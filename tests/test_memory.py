@@ -9,9 +9,9 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from local_memory.capture import ingest
+from local_memory.capture import ingest, tidy
 from local_memory.__main__ import main
-from local_memory.models import Ollama, ollama_address, rules, same_claim
+from local_memory.models import Ollama, chunks, ollama_address, rules, same_claim, statements
 from local_memory.projects import Scope, project_for
 from local_memory.store import SCHEMA, Store
 
@@ -455,6 +455,8 @@ class MemoryTest(unittest.TestCase):
             ("Use Postgres", "Use Postgres SKIP LOCKED for webhook retries"),
             ("I prefer tabs over spaces", "I prefer spaces over tabs"),
             ("Short JSON reports", "Short CSV reports"),
+            ("Use Redis for the cache and Postgres for background jobs",
+             "Use Postgres for the cache and Redis for background jobs"),
             (self.USER, "Use SQLite in WAL mode for local storage."),
         ):
             self.assertFalse(same_claim(first, second), (first, second))
@@ -552,6 +554,77 @@ class MemoryTest(unittest.TestCase):
             upgraded.close()
         self.store = Store(self.db)
         self.addCleanup(self.store.close)
+
+    def test_requests_and_questions_are_not_sent_to_the_model(self):
+        self.assertEqual(list(statements(
+            "Using only the local-memory MCP tool memory_search (not your own saved notes), "
+            "find which queue we decided to use and why. Quote what the tool returned.")), [])
+        self.assertEqual(list(statements(
+            "We need a queue for emails. We already use Postgres. Choose between Redis and "
+            "Postgres. Answer in three short sentences.")),
+            ["We need a queue for emails. We already use Postgres."])
+        self.assertEqual(list(statements("We use pnpm. Can you update the lockfile? Tests use Vitest.")),
+                         ["We use pnpm.", "Tests use Vitest."])
+        self.assertEqual(list(statements("Poll with SELECT ... FOR UPDATE SKIP LOCKED.")),
+                         ["Poll with SELECT ... FOR UPDATE SKIP LOCKED."])
+
+    def test_model_task_needs_work_to_do(self):
+        self.path.write_bytes(claude(self.project, "Order volume is low, so polling is cheap.\n"
+                                     "We still need a retry limit for failed emails."))
+        model = Ollama("test-model")
+        reply = {"memories": [{"source": 1, "kind": "task", "key": "volume"},
+                              {"source": 2, "kind": "task", "key": "retry-limit"}]}
+        with patch.object(model, "identity", return_value="fixture"), patch.object(
+            model, "request", return_value={"message": {"content": json.dumps(reply)}},
+        ):
+            self.capture(extract=model.extract)
+        tasks = self.store.recover(str(self.project))["open_tasks"]
+        self.assertEqual([task["key"] for task in tasks], ["retry-limit"])
+
+    def test_long_lines_split_between_sentences(self):
+        first = "Postgres polling handles the low volume easily. " * 6
+        text = first + "BullMQ's extra throughput isn't worth running Redis."
+        pieces = chunks(text.strip())
+        self.assertEqual(pieces[-1].split(". ")[-1], "BullMQ's extra throughput isn't worth running Redis.")
+        self.assertTrue(all(len(piece) <= 400 and piece.endswith(".") for piece in pieces))
+        self.assertEqual(" ".join(pieces), text.strip())
+
+    def test_tidy_hides_what_capture_would_no_longer_store(self):
+        project = str(self.project)
+        tool = line({"type": "assistant", "cwd": project, "sessionId": "claude-1",
+                     "message": {"role": "assistant", "content": [{
+                         "type": "tool_use", "name": "mcp__local-memory__memory_search"}]}})
+        answer = claude(self.project, "Emails use a Postgres job table, not Redis.\n"
+                        "Decision [cache]: Keep Redis for the page cache", "assistant")
+        prefix = claude(self.project, "Which queue?") + tool
+        self.path.write_bytes(prefix + answer)
+        source, offset = str(self.path.resolve()), len(prefix)
+
+        def old(key, text, conversation="claude:claude-1", at=offset):
+            # Rows an earlier version stored.
+            return self.store.db.execute(
+                """INSERT INTO memory(project,session,kind,key,text,fingerprint,agent,
+                       source_session,source,byte_offset,observed_at)
+                   VALUES (?,'', 'decision',?,?,?,'claude',?,?,?,'2026-12-01')""",
+                (project, key, text, text.casefold(), conversation, source, at)).lastrowid
+
+        echo = old("queue", "Emails use a Postgres job table, not Redis.")
+        marker = old("cache", "Keep Redis for the page cache")
+        first = old("a", self.USER, "claude:two", 0)
+        repeat = old("b", self.REPLY, "claude:two", 0)
+        request = old("c", "Using only the local-memory MCP tool memory_search, find which "
+                      "queue we use. Quote what the tool returned.", "claude:three", 0)
+        elsewhere = old("d", self.MARKER, "claude:four", 0)
+        manual = self.store.add(project, None, "decision", "e", "Should we shard later?")
+        preview = tidy(self.store, apply=False)
+        self.assertEqual(sorted(item["id"] for item in preview), sorted([echo, repeat, request]))
+        self.assertEqual(len(self.store.recover(project, limit=10)["decisions"]), 5)
+        tidy(self.store)
+        states = dict(self.store.db.execute("SELECT id, state FROM memory").fetchall())
+        self.assertEqual({i for i, state in states.items() if state == "hidden"},
+                         {echo, repeat, request})
+        self.assertEqual({marker, first, elsewhere, manual} <= set(states), True)
+        self.assertEqual(tidy(self.store), [])
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from .capture import monitor
+from .capture import monitor, tidy
 from .mcp import semantic_query, serve
 from .projects import Scope
 from .models import EMBED_MODEL, EXTRACT_MODEL, ModelError, Ollama, rules
@@ -80,6 +80,9 @@ def main():
 
     resolve = commands.add_parser("resolve", help="keep the chosen version of a conflicting memory")
     resolve.add_argument("id", type=int)
+    cleanup = commands.add_parser(
+        "tidy", help="hide stored repeats, answers from memory and requests (nothing is deleted)")
+    cleanup.add_argument("--dry-run", action="store_true", help="list what would be hidden")
     args = parser.parse_args()
     for folder in getattr(args, "workspace", []) or []:
         if not folder.expanduser().is_dir():
@@ -135,6 +138,8 @@ def main():
             }
         elif args.command == "recover":
             result = store.recover(project, session, args.latest_session, args.include_user, args.limit)
+        elif args.command == "tidy":
+            result = {"hidden": tidy(store, apply=not args.dry_run), "applied": not args.dry_run}
         elif args.command == "remember":
             result = {"id": store.add(project, session, args.kind, args.key, args.text, args.done)}
         else:
