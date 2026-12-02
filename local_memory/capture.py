@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import ModelError, prose_lines, redact, rules, same_claim, statements
+from .models import HASH_KEY, ModelError, prose_lines, redact, rules, same_claim, statements, text_key
 from .store import now
 
 LOG = logging.getLogger(__name__)
@@ -160,15 +160,28 @@ def recalled_offsets(path, agent):
                 offsets[byte_offset] = redact(clean)
 
 
+KEPT = "CREATE TABLE IF NOT EXISTS tidy_kept(memory_id INTEGER PRIMARY KEY)"
+
+
 def tidy(store, apply=True):
     """Hide stored memories that the current capture rules would not store:
     repeats within one conversation, answers built from memory, and requests.
-    Rows are hidden (state 'hidden'), not deleted, and manual entries are kept."""
+    A memory with a request after the statement ("... Please just acknowledge
+    this.") is hidden and replaced by the statement alone. Rows are hidden
+    (state 'hidden'), never deleted; manual entries and rows restored with
+    undo() are left alone."""
+    if apply:
+        store.db.execute(KEPT)
+    restored = store.db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='tidy_kept'").fetchone()
     rows = store.db.execute(
-        """SELECT id, project, session, kind, key, text, agent, source_session, source, byte_offset
-           FROM memory WHERE state='active' AND agent!='manual' ORDER BY id"""
+        f"""SELECT id, project, session, kind, key, text, agent, source_session, source,
+                   byte_offset, observed_at
+            FROM memory m WHERE state='active' AND agent!='manual'
+            {"AND NOT EXISTS (SELECT 1 FROM tidy_kept WHERE memory_id=m.id)" if restored else ""}
+            ORDER BY id"""
     ).fetchall()
-    hidden, kept, recalled = [], {}, {}
+    hidden, kept, recalled, replacements = [], {}, {}, []
     for row in rows:
         reason = None
         source = (row["source"], row["agent"])
@@ -181,25 +194,53 @@ def tidy(store, apply=True):
                 recalled[source] = {}
         group = (row["project"], row["session"], row["kind"], row["source_session"])
         answer = recalled[source].get(row["byte_offset"])
+        parts = [part for line in prose_lines(row["text"]) for part in statements(line)]
+        statement = " ".join(parts)
         if answer is not None and not any(
                 " ".join(quote.split()) == row["text"]
                 for _, _, _, quote, _ in rules([{"role": "assistant", "text": answer}])):
             reason = "answer from memory"
-        elif row["kind"] != "task" and not any(statement for line in prose_lines(row["text"])
-                                               for statement in statements(line)):
+        elif row["kind"] != "task" and not parts:
             reason = "request or question"
-        elif row["kind"] != "task" and any(same_claim(earlier["text"], row["text"])
+        elif row["kind"] != "task" and any(same_claim(earlier["text"], statement)
                                            for earlier in kept.get(group, [])):
             reason = "repeat in one conversation"
+        elif row["kind"] != "task" and " ".join(statement.split()) != row["text"]:
+            reason = "request after the statement"
+            replacements.append((row, statement))
         if reason:
-            hidden.append({"id": row["id"], "reason": reason, "text": row["text"]})
-        elif row["kind"] != "task":
-            kept.setdefault(group, []).append(row)
+            item = {"id": row["id"], "reason": reason, "text": row["text"]}
+            if reason == "request after the statement":
+                item["kept_text"] = statement
+            hidden.append(item)
+        if not reason or reason == "request after the statement":
+            if row["kind"] != "task":
+                kept.setdefault(group, []).append({"text": statement})
     if apply and hidden:
+        by_id = {item["id"]: item for item in hidden}
         with store.transaction():
             store.db.executemany("UPDATE memory SET state='hidden' WHERE id=? AND state='active'",
                                  [(item["id"],) for item in hidden])
+            for row, statement in replacements:
+                key = text_key(statement) if HASH_KEY.fullmatch(row["key"]) else row["key"]
+                by_id[row["id"]]["replacement"] = store.record(
+                    row["project"] or None, row["session"] or None, row["kind"], key, statement,
+                    row["agent"], row["source_session"], row["source"], row["byte_offset"],
+                    row["observed_at"])
     return hidden
+
+
+def undo(store, ids):
+    """Show hidden memories again and keep later tidy runs from hiding them."""
+    store.db.execute(KEPT)
+    restored = []
+    with store.transaction():
+        for identifier in ids:
+            if store.db.execute("UPDATE memory SET state='active' WHERE id=? AND state='hidden'",
+                                (identifier,)).rowcount:
+                store.db.execute("INSERT OR IGNORE INTO tidy_kept VALUES (?)", (identifier,))
+                restored.append(identifier)
+    return restored
 
 
 ALL_PROJECTS = "*"  # cursor key: one reader per transcript serves every project

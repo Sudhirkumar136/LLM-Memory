@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from .capture import monitor, tidy
+from .capture import monitor, tidy, undo
 from .mcp import semantic_query, serve
 from .projects import Scope
 from .models import EMBED_MODEL, EXTRACT_MODEL, ModelError, Ollama, rules
@@ -82,7 +82,10 @@ def main():
     resolve.add_argument("id", type=int)
     cleanup = commands.add_parser(
         "tidy", help="hide stored repeats, answers from memory and requests (nothing is deleted)")
-    cleanup.add_argument("--dry-run", action="store_true", help="list what would be hidden")
+    mode = cleanup.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="list what would be hidden")
+    mode.add_argument("--undo", nargs="+", type=int, metavar="ID",
+                      help="show these hidden memories again and keep them")
     args = parser.parse_args()
     for folder in getattr(args, "workspace", []) or []:
         if not folder.expanduser().is_dir():
@@ -139,7 +142,10 @@ def main():
         elif args.command == "recover":
             result = store.recover(project, session, args.latest_session, args.include_user, args.limit)
         elif args.command == "tidy":
-            result = {"hidden": tidy(store, apply=not args.dry_run), "applied": not args.dry_run}
+            if args.undo:
+                result = {"restored": undo(store, args.undo)}
+            else:
+                result = {"hidden": tidy(store, apply=not args.dry_run), "applied": not args.dry_run}
         elif args.command == "remember":
             result = {"id": store.add(project, session, args.kind, args.key, args.text, args.done)}
         else:

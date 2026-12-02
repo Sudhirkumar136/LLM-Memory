@@ -9,7 +9,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from local_memory.capture import ingest, tidy
+from local_memory.capture import ingest, tidy, undo
 from local_memory.__main__ import main
 from local_memory.models import Ollama, chunks, ollama_address, rules, same_claim, statements
 from local_memory.projects import Scope, project_for
@@ -621,6 +621,16 @@ class MemoryTest(unittest.TestCase):
         tasks = self.store.recover(str(self.project))["open_tasks"]
         self.assertEqual([task["key"] for task in tasks], ["retry-limit"])
 
+    def test_natural_decision_keeps_the_statement_and_a_readable_key(self):
+        self.path.write_bytes(claude(self.project,
+            "We decided to send order emails through a Postgres job table. "
+            "Please just acknowledge this in one sentence, no code changes."))
+        self.capture()
+        (decision,) = self.store.recover(str(self.project))["decisions"]
+        self.assertEqual((decision["key"], decision["text"]),
+                         ("send-order-emails-postgres-job-table",
+                          "send order emails through a Postgres job table."))
+
     def test_long_lines_split_between_sentences(self):
         first = "Postgres polling handles the low volume easily. " * 6
         text = first + "BullMQ's extra throughput isn't worth running Redis."
@@ -650,21 +660,37 @@ class MemoryTest(unittest.TestCase):
 
         echo = old("queue", "Emails use a Postgres job table, not Redis.")
         marker = old("cache", "Keep Redis for the page cache")
-        first = old("a", self.USER, "claude:two", 0)
+        first = old("df94f8aaa1e5d263cc76", self.USER, "claude:two", 0)
         repeat = old("b", self.REPLY, "claude:two", 0)
         request = old("c", "Using only the local-memory MCP tool memory_search, find which "
                       "queue we use. Quote what the tool returned.", "claude:three", 0)
         elsewhere = old("d", self.MARKER, "claude:four", 0)
         manual = self.store.add(project, None, "decision", "e", "Should we shard later?")
         preview = tidy(self.store, apply=False)
-        self.assertEqual(sorted(item["id"] for item in preview), sorted([echo, repeat, request]))
+        reasons = {item["id"]: item["reason"] for item in preview}
+        self.assertEqual(reasons, {echo: "answer from memory", first: "request after the statement",
+                                   repeat: "repeat in one conversation",
+                                   request: "request or question"})
         self.assertEqual(len(self.store.recover(project, limit=10)["decisions"]), 5)
-        tidy(self.store)
+        result = {item["id"]: item for item in tidy(self.store)}
         states = dict(self.store.db.execute("SELECT id, state FROM memory").fetchall())
         self.assertEqual({i for i, state in states.items() if state == "hidden"},
-                         {echo, repeat, request})
-        self.assertEqual({marker, first, elsewhere, manual} <= set(states), True)
+                         {echo, first, repeat, request})
+        replacement = self.store.db.execute(
+            "SELECT key, text, source_session FROM memory WHERE id=?",
+            (result[first]["replacement"],)).fetchone()
+        self.assertEqual(tuple(replacement), (
+            "send-order-confirmation-emails-postgres-job",
+            "send order-confirmation emails through a Postgres job table polled with SELECT ... "
+            "FOR UPDATE SKIP LOCKED instead of Redis and BullMQ, because we do not want to run "
+            "another service in production.", "claude:two"))
+        self.assertTrue({marker, elsewhere, manual} <= {i for i, s in states.items() if s == "active"})
         self.assertEqual(tidy(self.store), [])
+        # Undo shows a row again, and later runs leave it alone.
+        self.assertEqual(undo(self.store, [request, marker]), [request])
+        self.assertEqual(tidy(self.store), [])
+        self.assertEqual(self.store.db.execute("SELECT state FROM memory WHERE id=?",
+                                               (request,)).fetchone()[0], "active")
 
 
 if __name__ == "__main__":

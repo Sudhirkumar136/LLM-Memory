@@ -48,8 +48,15 @@ def redact(text):
     return SECRET.sub("[REDACTED]", text)
 
 
+HASH_KEY = re.compile(r"[0-9a-f]{20}")  # keys before readable keys existed
+
+
 def text_key(text):
-    return hashlib.sha256(" ".join(text.casefold().split()).encode()).hexdigest()[:20]
+    """A readable key from the first topic words, for example
+    'send-order-confirmation-emails-postgres-job'."""
+    words = dict.fromkeys(ordered_words(re.sub(r"[`*_>#]+", " ", text.casefold())))
+    key = "-".join(list(words)[:6])[:60].strip("-")
+    return key or hashlib.sha256(" ".join(text.casefold().split()).encode()).hexdigest()[:20]
 
 
 # Words that carry no topic. A restatement keeps the topic words and drops these.
@@ -131,7 +138,9 @@ def same_claim(first, second):
 # Verbs that also start ordinary statements ("Search results are cached") count
 # only when followed by words that make them an instruction.
 REQUEST = re.compile(
-    r"(?:please\s+)?(?:(?:can|could|would|will) you|do we|did we|does it|is there|are there"
+    r"(?:please\s+)?(?:just\s+)?(?:(?:can|could|would|will) you|do we|did we|does it|is there|are there"
+    r"|acknowledge|confirm|reply|respond|no code changes?|(?:do not|don't) (?:change|edit|touch)"
+    r"|keep (?:it|this|the answer|your answer) (?:short|brief)"
     r"|should (?:we|i)|tell me|show me|remind me|let me know|look up"
     r"|(?:explain|describe|summari[sz]e|compare|recommend|suggest|quote)\s+(?:the|this|that|it|"
     r"what|which|how|why|whether|me|us|your|our|a|an|between|both|each|in)"
@@ -223,8 +232,12 @@ def rules(messages):
                     for kind, pattern in NATURAL:
                         phrasing = pattern.fullmatch(line)
                         if phrasing:
-                            quote = phrasing[1]
-                            candidates.append((index, kind, text_key(quote), quote, False))
+                            # Keep the statement, not instructions that follow it on
+                            # the same line ("... Please just acknowledge this.").
+                            kept = list(statements(phrasing[1]))
+                            if kept:
+                                quote = " ".join(kept)
+                                candidates.append((index, kind, text_key(quote), quote, False))
                             break
                 continue
             label, key, quote = match.groups()
