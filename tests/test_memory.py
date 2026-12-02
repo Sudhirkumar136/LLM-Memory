@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from unittest.mock import patch
 from local_memory.capture import ingest
 from local_memory.__main__ import main
 from local_memory.models import Ollama, ollama_address, rules
+from local_memory.projects import Scope, project_for
 from local_memory.store import Store
 
 
@@ -38,9 +40,16 @@ class MemoryTest(unittest.TestCase):
         self.store = Store(self.db)
         self.addCleanup(self.store.close)
         self.path = self.root / "transcript.jsonl"
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("MEMORY_PROJECTS", "MEMORY_WORKSPACES"):
+            os.environ.pop(name, None)
+        # The temporary folder is the workspace: repo/ and other/ are two projects.
+        self.scope = Scope(workspaces=[self.root])
 
-    def capture(self, agent="claude", extract=rules, project=None):
-        return ingest(self.store, self.path, agent, str(project or self.project), extract)
+    def capture(self, agent="claude", extract=rules, scope=None):
+        return ingest(self.store, self.path, agent, scope or self.scope, extract)
 
     def test_partial_line_restart_and_deduplication(self):
         data = claude(self.project, "Decision [database]: SQLite in WAL mode")
@@ -99,12 +108,13 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(self.store.add(project, None, "decision", "format", "Short JSON reports"), a)
         self.assertEqual([row["id"] for row in self.store.search(project, "short")], [b])
 
-    def test_capture_rejects_wrong_project_and_redacts(self):
+    def test_capture_files_each_line_under_its_project_and_redacts(self):
         self.path.write_bytes(claude(self.other, "Decision: separate database"))
         self.capture()
         self.assertEqual(self.store.search(str(self.project), "database"), [])
-        self.assertIsNone(self.store.cursor(str(self.path), str(self.project)))
-        self.path.write_bytes(claude(self.project, "Decision: database password=example-private"))
+        self.assertEqual(len(self.store.search(str(self.other), "database")), 1)
+        with self.path.open("ab") as stream:
+            stream.write(claude(self.project, "Decision: database password=example-private"))
         self.capture()
         rows = self.store.search(str(self.project), "database")
         self.assertEqual(len(rows), 1)
@@ -123,11 +133,90 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(memory["decisions"][0]["text"], "use SQLite for storage.")
         self.assertEqual(len(memory["decisions"]), 1)
 
-    def test_cursor_is_independent_for_each_project(self):
+    def test_session_that_changes_folder_feeds_both_projects(self):
+        outside = self.root.parent  # starts outside every workspace
+        self.path.write_bytes(
+            claude(outside, "Decision: never stored")
+            + claude(self.project, "Decision: repo uses SQLite")
+            + claude(self.other, "Decision: other uses Postgres")
+            + claude(self.project, "Decision: repo uses WAL mode")
+        )
+        while self.capture():
+            pass
+        self.assertEqual(self.store.search(str(self.project), "never"), [])
+        self.assertEqual(self.store.search(str(self.other), "never"), [])
+        repo = {row["text"] for row in self.store.search(str(self.project), "repo uses")}
+        self.assertEqual(repo, {"repo uses SQLite", "repo uses WAL mode"})
+        self.assertEqual([row["text"] for row in self.store.search(str(self.other), "Postgres")],
+                         ["other uses Postgres"])
+
+    def test_codex_turn_context_moves_the_session(self):
+        self.path.write_bytes(line({
+            "type": "session_meta", "payload": {"cwd": str(self.project), "id": "codex-2"},
+        }) + line({
+            "type": "event_msg", "payload": {"type": "user_message", "message": "Decision: first"},
+        }) + line({
+            "type": "turn_context", "payload": {"cwd": str(self.other)},
+        }) + line({
+            "type": "event_msg", "payload": {"type": "user_message", "message": "Decision: second"},
+        }) + line({
+            "type": "event_msg", "payload": {"type": "thread_settings_applied",
+                                             "thread_settings": {"cwd": str(self.project)}},
+        }) + line({
+            "type": "event_msg", "payload": {"type": "user_message", "message": "Decision: third"},
+        }))
+        while self.capture("codex"):
+            pass
+        texts = lambda project: sorted(row["text"] for row in
+                                       self.store.search(str(project), "first OR second OR third"))
+        self.assertEqual(texts(self.project), ["first", "third"])
+        self.assertEqual(texts(self.other), ["second"])
+
+    def test_upgrade_adopts_the_old_per_project_cursor(self):
         self.path.write_bytes(claude(self.project, "Decision: SQLite"))
-        self.capture(project=self.other)
         self.capture()
-        self.assertEqual(len(self.store.search(str(self.project), "SQLite")), 1)
+        # Rename the cursor to the key the previous version used.
+        self.store.db.execute("UPDATE cursor SET project=?", (str(self.project),))
+        self.store.db.commit()
+        self.assertEqual(self.capture(), 0)  # nothing is read twice
+        with self.path.open("ab") as stream:
+            stream.write(claude(self.project, "Decision: WAL mode"))
+        self.assertGreater(self.capture(), 0)
+        self.assertEqual(len(self.store.search(str(self.project), "WAL")), 1)
+
+    def test_project_identity(self):
+        workspace = self.root / "ws"
+        repo = workspace / "app"
+        (repo / "src" / "deep").mkdir(parents=True)
+        (repo / ".git").mkdir()
+        (workspace / "notes" / "drafts").mkdir(parents=True)
+        second = self.root / "ws2"
+        (second / "lib").mkdir(parents=True)
+        (second / "lib" / ".git").write_text("gitdir: elsewhere\n")  # a worktree
+        workspaces = [workspace, second]
+        self.assertEqual(project_for(repo / "src" / "deep", workspaces=workspaces), str(repo))
+        self.assertEqual(project_for(workspace / "notes" / "drafts", workspaces=workspaces),
+                         str(workspace / "notes"))
+        self.assertEqual(project_for(second / "lib", workspaces=workspaces), str(second / "lib"))
+        self.assertEqual(project_for(workspace, workspaces=workspaces), str(workspace))
+        self.assertIsNone(project_for(self.root / "other", workspaces=workspaces))
+        self.assertEqual(project_for(repo / "src", projects=[repo / "src"], workspaces=workspaces),
+                         str(repo / "src"))  # an explicit project wins over the repository
+        self.assertEqual(Scope().resolve(repo / "src"), str(repo / "src"))
+
+    def test_search_from_a_subfolder_uses_the_repository_memory(self):
+        (self.project / ".git").mkdir()
+        sub = self.project / "src"
+        sub.mkdir()
+        self.store.add(str(self.project), None, "decision", "db", "SQLite")
+        os.environ["MEMORY_WORKSPACES"] = str(self.root)
+        output = StringIO()
+        with patch.object(sys, "argv", ["memory.py", "--db", str(self.db), "search",
+                                        "--project", str(sub), "SQLite"]):
+            with redirect_stdout(output):
+                self.assertEqual(main(), 0)
+        self.assertEqual([hit["text"] for hit in json.loads(output.getvalue())["matches"]],
+                         ["SQLite"])
 
     def test_interrupted_session_keeps_last_prompt_after_watcher_restart(self):
         self.path.write_bytes(claude(self.project, "TODO [docs]: Finish the guide"))
@@ -136,7 +225,7 @@ class MemoryTest(unittest.TestCase):
             stream.write(claude(self.project, "The CLI examples pass.", "assistant"))
         reopened = Store(self.db)
         try:
-            ingest(reopened, self.path, "claude", str(self.project), rules)
+            ingest(reopened, self.path, "claude", self.scope, rules)
             recovery = reopened.recover(str(self.project), latest=True)
             self.assertEqual(recovery["checkpoint"]["prompt"], "TODO [docs]: Finish the guide")
             self.assertEqual(recovery["checkpoint"]["reply"], "The CLI examples pass.")

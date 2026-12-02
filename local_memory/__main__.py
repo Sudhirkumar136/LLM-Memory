@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .capture import monitor
 from .mcp import semantic_query, serve
+from .projects import Scope
 from .models import EMBED_MODEL, EXTRACT_MODEL, ModelError, Ollama, rules
 from .store import KINDS, Store
 
@@ -30,7 +31,11 @@ def main():
                         default=os.environ.get("LOCAL_MEMORY_DB", base / ".local-memory/memory.sqlite3"))
     commands = parser.add_subparsers(dest="command", required=True)
     watch = commands.add_parser("watch", help="poll opted-in transcript folders")
-    watch.add_argument("--project", required=True, type=Path)
+    watch.add_argument("--project", action="append", default=[], type=Path,
+                       help="a project folder to watch (repeatable)")
+    watch.add_argument("--workspace", action="append", default=[], type=Path,
+                       help="a folder of projects; each git repository or first-level "
+                            "folder in it is a project (repeatable)")
     watch.add_argument("--claude-root", type=Path, default=Path(
         os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "projects")
     watch.add_argument("--codex-root", type=Path, default=Path(
@@ -47,7 +52,9 @@ def main():
         ("mcp", "serve read-only tools over stdio"),
     ):
         command = commands.add_parser(name, help=help_text)
-        command.add_argument("--project", required=True, type=Path)
+        command.add_argument("--project", required=True, type=Path,
+                             help="the project folder, or any folder inside it")
+        command.add_argument("--workspace", action="append", default=[], type=Path)
         command.add_argument("--include-user", action="store_true", help="include shared preferences")
         if name in ("search", "mcp"):
             command.add_argument("--ollama", action="store_true", help="enable local semantic search")
@@ -64,6 +71,7 @@ def main():
     scope = remember.add_mutually_exclusive_group(required=True)
     scope.add_argument("--project", type=Path)
     scope.add_argument("--user", action="store_true", help="share a preference across projects")
+    remember.add_argument("--workspace", action="append", default=[], type=Path)
     remember.add_argument("--session")
     remember.add_argument("--kind", choices=sorted(KINDS), required=True)
     remember.add_argument("--key", required=True)
@@ -73,10 +81,24 @@ def main():
     resolve = commands.add_parser("resolve", help="keep the chosen version of a conflicting memory")
     resolve.add_argument("id", type=int)
     args = parser.parse_args()
-    project_path = getattr(args, "project", None)
-    project = str(project_path.expanduser().resolve()) if project_path else None
-    if project is not None and not Path(project).is_dir():
-        parser.error("--project must be an existing directory")
+    for folder in getattr(args, "workspace", []) or []:
+        if not folder.expanduser().is_dir():
+            parser.error(f"--workspace {folder} is not an existing directory")
+    project = scope = None
+    if args.command == "watch":
+        for folder in args.project:
+            if not folder.expanduser().is_dir():
+                parser.error(f"--project {folder} is not an existing directory")
+        scope = Scope.from_env(args.project, args.workspace)
+        if not scope:
+            parser.error("watch needs at least one --project or --workspace")
+    elif getattr(args, "project", None):
+        if not args.project.expanduser().is_dir():
+            parser.error("--project must be an existing directory")
+        # Any folder inside a project maps to that project's memory.
+        project = Scope.from_env(workspaces=args.workspace).resolve(args.project)
+        if project is None:
+            parser.error(f"{args.project} is not inside a configured project or workspace")
     session = getattr(args, "session", None)
     if session and not re.fullmatch(r"(claude|codex):[A-Za-z0-9_-]{1,128}", session):
         parser.error("--session must be an agent-prefixed transcript ID")
@@ -96,7 +118,7 @@ def main():
             ) if args.agent in ("both", agent)]
             extraction_model = args.extract_model or (EXTRACT_MODEL if use_ollama else None)
             extractor = Ollama(extraction_model).extract if extraction_model else rules
-            monitor(store, project, roots, extractor, embedder, args.interval, args.once)
+            monitor(store, scope, roots, extractor, embedder, args.interval, args.once)
             return 0
         if args.command == "mcp":
             store.db.execute("PRAGMA query_only=ON")

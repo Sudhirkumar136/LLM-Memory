@@ -5,7 +5,7 @@
 #
 # Optional environment variables:
 #   LLM_MEMORY_HOME   install folder (default ~/.llm-memory)
-#   WORKSPACE_DIR     folder that contains your projects (asked if not set)
+#   WORKSPACE_DIRS    folders that contain your projects, comma-separated (asked if not set)
 #   LLM_MEMORY_MCP=0  skip registering the MCP server in Claude Code and Codex
 set -eu
 
@@ -40,26 +40,38 @@ chmod 755 llm-memory
 if [ -f .env ]; then
   say "Keeping your existing settings in $DIR/.env"
 else
-  workspace="${WORKSPACE_DIR:-}"
-  if [ -z "$workspace" ]; then
+  workspaces="${WORKSPACE_DIRS:-${WORKSPACE_DIR:-}}"
+  if [ -z "$workspaces" ]; then
     default="$HOME/Projects"
     [ -d "$default" ] || default=""
-    ask "Folder that contains your projects${default:+ [$default]}: "
-    workspace="${answer:-$default}"
+    ask "Folders that contain your projects, separated by commas${default:+ [$default]}: "
+    workspaces="${answer:-$default}"
   fi
-  [ -n "$workspace" ] || die "set WORKSPACE_DIR to the folder that contains your projects"
-  case "$workspace" in "~"*) workspace="$HOME${workspace#\~}" ;; esac
-  [ -d "$workspace" ] || die "$workspace is not a folder"
-  workspace="$(cd "$workspace" && pwd -P)"
-  sed "s#^WORKSPACE_DIR=.*#WORKSPACE_DIR=$workspace#" .env.example > .env
+  [ -n "$workspaces" ] || die "set WORKSPACE_DIRS to the folders that contain your projects"
+  checked=""
+  old_ifs="$IFS"; IFS=","
+  for workspace in $workspaces; do
+    IFS="$old_ifs"
+    workspace="$(printf '%s' "$workspace" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    case "$workspace" in "~"*) workspace="$HOME${workspace#\~}" ;; esac
+    if [ -n "$workspace" ]; then
+      [ -d "$workspace" ] || die "$workspace is not a folder"
+      checked="${checked:+$checked,}$(cd "$workspace" && pwd -P)"
+    fi
+    IFS=","
+  done
+  IFS="$old_ifs"
+  [ -n "$checked" ] || die "set WORKSPACE_DIRS to the folders that contain your projects"
+  grep -v '^WORKSPACE_DIRS=' .env.example > .env
+  printf 'WORKSPACE_DIRS=%s\n' "$checked" >> .env
   chmod 600 .env
-  say "Projects folder: $workspace (mounted read-only)"
+  say "Project folders: $checked (mounted read-only)"
 fi
 
 say "Pulling images"
-docker compose pull --quiet
+docker compose -f compose.yaml pull --quiet
 say "Starting; the first start downloads about 1.6 GB of models"
-docker compose up -d
+./llm-memory up
 
 if [ "${LLM_MEMORY_MCP:-1}" != "0" ]; then
   if command -v claude >/dev/null 2>&1; then
@@ -82,12 +94,12 @@ fi
 
 cat <<EOF
 
-Done. The memory engine is running and watches every project in your projects folder.
+Done. The memory engine is running and watches every project in your project folders.
 
   Follow startup:   docker logs -f llm-memory
   Search memory:    $DIR/llm-memory search --project /path/to/project "query"
-  Settings:         $DIR/.env  (apply with: cd $DIR && docker compose up -d)
-  Update:           cd $DIR && docker compose pull && docker compose up -d
+  Settings:         $DIR/.env  (apply with: $DIR/llm-memory up)
+  Update:           cd $DIR && docker compose pull && ./llm-memory up
   Stop:             cd $DIR && docker compose down
 
 Ask your agent to call memory_recover at the start of each session, for example

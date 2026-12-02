@@ -1,7 +1,9 @@
 # Everything runs in containers: Python, SQLite (FTS5), Ollama and its models.
 # The host needs only Docker. Create .env (see .env.example), then:
-#   docker compose up -d
-# Update to the latest image: docker compose pull && docker compose up -d
+#   ./llm-memory up
+# which writes compose.workspaces.yaml (one read-only mount per WORKSPACE_DIRS folder)
+# and starts everything. Afterwards plain `docker compose ...` uses the same files.
+# Update to the latest image: docker compose pull && ./llm-memory up
 name: llm-memory
 
 services:
@@ -26,14 +28,13 @@ services:
     env_file: .env
     environment:
       OLLAMA_HOST: ollama:11434
-      MEMORY_WORKSPACE: ${WORKSPACE_DIR}
       MEMORY_CLAUDE_ROOT: ${CLAUDE_DIR:-${HOME}/.claude}/projects
       MEMORY_CODEX_ROOT: ${CODEX_DIR:-${HOME}/.codex}/sessions
     volumes:
-      # Agent transcripts and projects, read-only, at the same paths as on the host.
+      # Agent transcripts, read-only, at the same paths as on the host. The project
+      # folders are mounted the same way by compose.workspaces.yaml.
       - ${CLAUDE_DIR:-${HOME}/.claude}:${CLAUDE_DIR:-${HOME}/.claude}:ro
       - ${CODEX_DIR:-${HOME}/.codex}:${CODEX_DIR:-${HOME}/.codex}:ro
-      - ${WORKSPACE_DIR:?set WORKSPACE_DIR in .env}:${WORKSPACE_DIR}:ro
       - memory-data:/data             # the SQLite memory store
     depends_on:
       ollama:

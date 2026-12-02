@@ -67,6 +67,12 @@ def parse(record, agent, cwd, session):
         if kind == "session_meta":
             meta = object_dict(payload.get("meta")) or payload
             return meta.get("cwd", ""), meta.get("id", ""), None, ""
+        if kind == "turn_context":
+            # Codex records the working directory for every turn.
+            return payload.get("cwd") or cwd, session, None, ""
+        if kind == "event_msg" and payload.get("type") == "thread_settings_applied":
+            settings = object_dict(payload.get("thread_settings"))
+            return settings.get("cwd") or cwd, session, None, ""
         if kind == "event_msg":
             role = {"user_message": "user", "agent_message": "assistant"}.get(payload.get("type"))
             text = payload.get("message")
@@ -99,98 +105,115 @@ def observed_time(value, fallback):
     return fallback
 
 
-def ingest(store, path, agent, project, extract):
-    """Consume at most one batch. Return progress even if it yielded no memories."""
+ALL_PROJECTS = "*"  # cursor key: one reader per transcript serves every project
+
+
+def starting_cursor(store, source):
+    """The cursor to resume from; adopts a pre-upgrade per-project cursor once."""
+    current = store.cursor(source, ALL_PROJECTS)
+    if current is not None:
+        return current, current
+    legacy = store.db.execute(
+        "SELECT * FROM cursor WHERE source=? AND project!=? ORDER BY offset DESC LIMIT 1",
+        (source, ALL_PROJECTS),
+    ).fetchone()
+    return None, legacy
+
+
+def ingest(store, path, agent, scope, extract, seen=None):
+    """Consume at most one batch. Each line is filed under the project of its own
+    working directory, so a session that moves between projects feeds all of them.
+    A batch never mixes projects. Return progress even if it yielded no memories."""
     if path.is_symlink() or not path.is_file():
         return 0
     source = str(path.resolve())
-    previous = store.cursor(source, project)
+    previous, resume = starting_cursor(store, source)
     with path.open("rb") as stream:
         info = os.fstat(stream.fileno())
         identity = f"{agent}:{info.st_dev}:{info.st_ino}"
         offset, cwd, session = 0, "", ""
-        if (previous and previous["identity"] == identity and previous["offset"] <= info.st_size
-                and anchor(stream, previous["offset"]) == previous["anchor"]):
-            offset, cwd, session = previous["offset"], previous["cwd"], previous["session"]
+        if (resume and resume["identity"] == identity and resume["offset"] <= info.st_size
+                and anchor(stream, resume["offset"]) == resume["anchor"]):
+            offset, cwd, session = resume["offset"], resume["cwd"], resume["session"]
         start = offset
-        owned = bool(start)
         stream.seek(offset)
         messages = []
         fallback = now()
-        project_cache = {}
+        projects = {}
         for _ in range(128):
             byte_offset = stream.tell()
             record = read_record(stream)
             if record is None:
                 break
-            offset = stream.tell()
-            cwd, session, role, text = parse(record, agent, cwd, session)
-            cwd = cwd if isinstance(cwd, str) else ""
-            session = session if isinstance(session, str) else ""
-            if not os.path.isabs(cwd):
-                continue
-            if cwd not in project_cache:
-                project_cache[cwd] = str(Path(cwd).resolve())
-            same_project = project_cache[cwd] == project
-            if not owned:
-                if not same_project:
-                    return 0
-                owned = True
-            if (not same_project or role not in ("user", "assistant") or not text.strip()
-                    or not SESSION_ID.fullmatch(session) or CONTROL_TEXT.search(text)):
-                continue
-            clean = redact(text).strip()
-            if not clean:
-                continue
-            messages.append({"role": role, "text": clean[:MAX_TEXT], "offset": byte_offset,
-                             "session": f"{agent}:{session}",
-                             "time": observed_time(record.get("timestamp"), fallback)})
-            if len(messages) >= MAX_MESSAGES:
-                break
-        if offset == start or not owned:
+            next_cwd, next_session, role, text = parse(record, agent, cwd, session)
+            next_cwd = next_cwd if isinstance(next_cwd, str) else ""
+            next_session = next_session if isinstance(next_session, str) else ""
+            project = None
+            if os.path.isabs(next_cwd):
+                if next_cwd not in projects:
+                    projects[next_cwd] = scope.resolve(next_cwd)
+                project = projects[next_cwd]
+            clean = ""
+            if (project is not None and role in ("user", "assistant") and text.strip()
+                    and SESSION_ID.fullmatch(next_session) and not CONTROL_TEXT.search(text)):
+                clean = redact(text).strip()
+            if clean and messages and messages[-1]["project"] != project:
+                break  # leave this line for the next batch, which belongs to its project
+            offset, cwd, session = stream.tell(), next_cwd, next_session
+            if clean:
+                messages.append({"role": role, "text": clean[:MAX_TEXT], "offset": byte_offset,
+                                 "project": project, "session": f"{agent}:{session}",
+                                 "time": observed_time(record.get("timestamp"), fallback)})
+                if len(messages) >= MAX_MESSAGES:
+                    break
+        if offset == start:
             return 0
         boundary = anchor(stream, offset)
 
     candidates = extract(messages) if messages else []
     with store.transaction():
         # Two pollers may read the same batch. Only the first can advance this cursor.
-        if store.cursor(source, project) != previous:
+        if store.cursor(source, ALL_PROJECTS) != previous:
             return 0
         for message in messages:
-            store.checkpoint(project, message["session"], agent, source, message["offset"],
-                             message["time"], message["role"], message["text"])
+            store.checkpoint(message["project"], message["session"], agent, source,
+                             message["offset"], message["time"], message["role"], message["text"])
         for index, kind, key, text, done in sorted(candidates, key=lambda candidate: candidate[0]):
             if not key.strip() or not text.strip():
                 continue
             message = messages[index]
-            store.record(project, None, kind, key, text, agent, message["session"],
+            store.record(message["project"], None, kind, key, text, agent, message["session"],
                          source, message["offset"], message["time"], done)
         store.db.execute(
             """INSERT INTO cursor VALUES(?,?,?,?,?,?,?) ON CONFLICT(source,project) DO UPDATE SET
                identity=excluded.identity, offset=excluded.offset, anchor=excluded.anchor,
                session=excluded.session, cwd=excluded.cwd""",
-            (source, project, identity, offset, boundary, session, cwd if cwd in project_cache
-             and project_cache[cwd] == project else ""),
+            (source, ALL_PROJECTS, identity, offset, boundary, session, cwd),
         )
+    if seen is not None:
+        for project in sorted({p for p in projects.values() if p} - seen):
+            seen.add(project)
+            print(f"[llm-memory] found project {project}", flush=True)
     return offset - start
 
 
-def scan(store, project, roots, extract):
+def scan(store, scope, roots, extract, seen=None):
     progressed = 0
     for agent, root in roots:
         pattern = "*/*.jsonl" if agent == "claude" else "**/rollout-*.jsonl"
         for path in sorted(root.glob(pattern)):
             try:
-                progressed += ingest(store, path, agent, project, extract)
+                progressed += ingest(store, path, agent, scope, extract, seen)
             except OSError as error:
                 LOG.warning("transcript read failed (%s)", error.__class__.__name__)
     return progressed
 
 
-def monitor(store, project, roots, extract, embedder, interval, once):
+def monitor(store, scope, roots, extract, embedder, interval, once):
+    seen = set()
     while True:
         try:
-            progressed = scan(store, project, roots, extract)
+            progressed = scan(store, scope, roots, extract, seen)
         except (ModelError, sqlite3.OperationalError) as error:
             # The cursor for a failed batch is still at that batch's start.
             if once:
@@ -200,7 +223,7 @@ def monitor(store, project, roots, extract, embedder, interval, once):
             continue
         if embedder:
             try:
-                indexed = store.index(embedder.identity(), embedder.embed, project=project)
+                indexed = store.index(embedder.identity(), embedder.embed)
             except (ModelError, ValueError, sqlite3.OperationalError) as error:
                 if once:
                     raise

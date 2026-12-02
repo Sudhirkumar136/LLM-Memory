@@ -20,7 +20,7 @@ With Docker running, one command; no clone, no Python:
 curl -fsSL https://raw.githubusercontent.com/Sudhirkumar136/LLM-Memory/main/install.sh | sh
 ```
 
-It asks for the folder that contains your projects, writes `~/.llm-memory/.env`, pulls the images, starts the stack and registers the MCP server in Claude Code and Codex (when installed) for all projects. Run it again to update the files; your `.env` is kept. Set `LLM_MEMORY_MCP=0` to skip the MCP registration.
+It asks for the folders that contain your projects (comma-separated), writes `~/.llm-memory/.env`, pulls the images, starts the stack and registers the MCP server in Claude Code and Codex (when installed) for all projects. Run it again to update the files; your `.env` is kept. Set `LLM_MEMORY_MCP=0` to skip the MCP registration.
 
 Without the script, the same thing by hand:
 
@@ -28,14 +28,16 @@ Without the script, the same thing by hand:
 mkdir -p ~/.llm-memory && cd ~/.llm-memory
 curl -fsSLO https://raw.githubusercontent.com/Sudhirkumar136/LLM-Memory/main/compose.yaml
 curl -fsSLO https://raw.githubusercontent.com/Sudhirkumar136/LLM-Memory/main/llm-memory && chmod +x llm-memory
-echo "WORKSPACE_DIR=$HOME/Projects" > .env
-docker compose up -d
+echo "WORKSPACE_DIRS=$HOME/Projects,$HOME/Work" > .env
+./llm-memory up
 docker logs -f llm-memory
 ```
 
-Update with `docker compose pull && docker compose up -d`; stop with `docker compose down`. From a clone of this repository, `docker compose up -d` builds the image from source instead (`compose.override.yaml`).
+`./llm-memory up` writes `compose.workspaces.yaml` (one read-only mount per folder in `WORKSPACE_DIRS`), points `COMPOSE_FILE` in `.env` at it and starts the stack, so plain `docker compose` commands in that folder keep working. Run it again after changing `WORKSPACE_DIRS`. Update with `docker compose pull && ./llm-memory up`; stop with `docker compose down`. From a clone of this repository, `./llm-memory up` builds the image from source instead (`compose.override.yaml`).
 
-On start the memory container waits for Ollama and downloads missing models. Then it finds every project under `WORKSPACE_DIR` that Claude Code or Codex has worked in, runs one watcher per project, picks up new projects as you open them, and restarts any watcher that exits. All projects share one database, and each project only ever sees its own memories. `docker ps` shows it as `healthy` while every watcher is running. It keeps watching until you run `docker compose down`, and `restart: unless-stopped` brings it back after a reboot of Docker.
+On start the memory container waits for Ollama and downloads missing models. Then one watcher reads every Claude Code and Codex transcript and files each message under the project of the folder the agent was in **at that line**, so a session that `cd`s from one project into another feeds both, and a session that starts outside your folders is picked up once it moves in. New projects need no setup. The watcher is restarted if it exits. All projects share one database, and each project only ever sees its own memories. `docker ps` shows it as `healthy` while the watcher is running.
+
+**What counts as a project.** Inside a `WORKSPACE_DIRS` folder, a project is the nearest folder with a `.git` entry (repositories, worktrees and submodules), so `app/src/api` shares the memory of `app`. A folder that is not in a repository belongs to its top-level folder in the workspace. Folders outside `WORKSPACE_DIRS` are ignored. `MEMORY_PROJECTS` can name project folders explicitly; an explicit folder and everything under it is one project. It keeps watching until you run `docker compose down`, and `restart: unless-stopped` brings it back after a reboot of Docker.
 
 Your projects and the agents' folders are mounted **read-only at the same paths as on the host**, because the engine matches transcripts to projects by absolute path. The database lives in the `memory-data` volume and the models in `ollama-models`. The Ollama container publishes no port and runs with `OLLAMA_NO_CLOUD=1`.
 
@@ -45,27 +47,26 @@ On macOS, Ollama in a container runs on the CPU. The default models are small en
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `WORKSPACE_DIR` | required | Host folder containing your projects |
-| `MEMORY_PROJECTS` | `auto` | `auto`: every project under `WORKSPACE_DIR` with agent sessions. Or comma-separated absolute paths |
-| `MEMORY_DISCOVER_INTERVAL` | `30` | Seconds between scans for new projects in `auto` mode |
+| `WORKSPACE_DIRS` | required | Host folders containing your projects, comma-separated (`WORKSPACE_DIR`, one folder, still works) |
+| `MEMORY_PROJECTS` | `auto` | `auto`: every project in `WORKSPACE_DIRS`. Or comma-separated project folders inside them |
 | `CLAUDE_DIR`, `CODEX_DIR` | `~/.claude`, `~/.codex` | Agent data folders |
 | `MEMORY_AGENTS` | `both` | `both`, `claude` or `codex` |
 | `MEMORY_INTERVAL` | `3` | Seconds between transcript polls |
 | `MEMORY_OLLAMA` | `1` | `1`: model extraction and search by meaning. `0`: marker lines only |
 | `MEMORY_EXTRACT_MODEL` | `qwen2.5:1.5b` | Extraction model |
-| `MEMORY_EMBED_MODEL` | `embeddinggemma` | Embedding model, shared by the watchers and MCP |
+| `MEMORY_EMBED_MODEL` | `embeddinggemma` | Embedding model, shared by the watcher and MCP |
 | `MEMORY_PULL_MODELS` | `1` | Download missing models before watching |
 | `MEMORY_OLLAMA_WAIT` | `180` | Seconds to wait for Ollama before exiting (Docker then restarts the container) |
 | `MEMORY_INCLUDE_USER` | `0` | `1` lets MCP servers return user-wide preferences |
 
-Apply changes with `docker compose up -d`.
+Apply changes with `./llm-memory up`.
 
 ## Commands
 
 `llm-memory` (in `~/.llm-memory` after the install, or the repository root) runs a command inside the running container:
 
 ```sh
-./llm-memory search --project "$PROJECT" "database storage"
+./llm-memory search --project "$PROJECT" "database storage"   # any folder inside the project
 ./llm-memory search --project "$PROJECT" --ollama "How do we persist data?"
 ./llm-memory recover --project "$PROJECT" --latest-session
 ./llm-memory remember --project "$PROJECT" --kind decision --key db "Use Postgres 16."
@@ -75,7 +76,7 @@ Apply changes with `docker compose up -d`.
 
 ## Connect Claude Code and Codex (MCP)
 
-The installer does this for you. To do it by hand, register the server once; it serves every project. `./llm-memory mcp` without a path uses the folder the agent starts it in, which must be inside `WORKSPACE_DIR`. The server is read-only, sees only that project's memories, and applies the container's model settings.
+The installer does this for you. To do it by hand, register the server once; it serves every project. `./llm-memory mcp` without a path uses the folder the agent starts it in, which must be inside `WORKSPACE_DIRS`; a subfolder of a repository uses the repository's memory. The server is read-only, sees only that project's memories, and applies the container's model settings.
 
 ```sh
 claude mcp add --scope user --transport stdio local-memory -- \

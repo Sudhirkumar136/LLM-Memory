@@ -1,9 +1,12 @@
-"""Container entry point: prepare Ollama, then keep one watcher running per project.
+"""Container entry point: prepare Ollama, then keep the watcher running.
+
+One watcher reads every transcript and files each message under the project of the
+folder the agent was in at that moment (see local_memory/projects.py).
 
 Usage inside the container:
-  llm-memory                      supervise watchers (the default)
-  llm-memory mcp <project>        MCP server using the container's settings
-  llm-memory health               exit 0 while every watcher is running
+  llm-memory                      supervise the watcher (the default)
+  llm-memory mcp <folder>         MCP server for the project that contains <folder>
+  llm-memory health               exit 0 while the watcher is running
   llm-memory <memory.py args...>  any other engine command, e.g. search or recover
 All settings come from environment variables; see .env.example.
 """
@@ -18,10 +21,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, "/app")
-from local_memory.capture import parse, read_record  # noqa: E402
 from local_memory.models import (  # noqa: E402
     EMBED_MODEL, EXTRACT_MODEL, ModelError, Ollama, ollama_address,
 )
+from local_memory.projects import split_paths  # noqa: E402
 
 ENGINE = ["python", "/app/memory.py"]
 HEARTBEAT = Path("/tmp/llm-memory-heartbeat")
@@ -49,13 +52,16 @@ def number(name, default, minimum):
 
 def settings():
     raw = os.environ.get("MEMORY_PROJECTS", "").strip()
-    auto = raw.lower() in ("", "auto")
-    projects = [] if auto else [p.strip() for p in raw.split(",") if p.strip()]
+    projects = [] if raw.lower() in ("", "auto") else split_paths(raw)
+    # MEMORY_WORKSPACE (one folder) is the older name; both are accepted.
+    workspaces = list(dict.fromkeys(split_paths(os.environ.get("MEMORY_WORKSPACES", ""))
+                                    + split_paths(os.environ.get("MEMORY_WORKSPACE", ""))))
+    # Every engine command started from here resolves projects from these variables.
+    os.environ["MEMORY_WORKSPACES"] = ",".join(workspaces)
+    os.environ["MEMORY_PROJECTS"] = ",".join(projects)
     return {
-        "auto": auto,
         "projects": projects,
-        "workspace": os.environ.get("MEMORY_WORKSPACE", "").strip(),
-        "discover_interval": number("MEMORY_DISCOVER_INTERVAL", 30, 1),
+        "workspaces": workspaces,
         "agents": os.environ.get("MEMORY_AGENTS", "both").strip() or "both",
         "interval": number("MEMORY_INTERVAL", 3, 0.1),
         "ollama": flag("MEMORY_OLLAMA"),
@@ -138,47 +144,8 @@ def ensure_model(name, pull):
     log(f"model ready: {model.model}")
 
 
-def transcript_cwd(path, agent):
-    """Return the working directory a transcript was recorded in, or '' if not yet known."""
-    cwd, session = "", ""
-    try:
-        with path.open("rb") as stream:
-            for _ in range(50):
-                record = read_record(stream)
-                if record is None:
-                    break
-                cwd, session, _, _ = parse(record, agent, cwd, session)
-                if isinstance(cwd, str) and os.path.isabs(cwd):
-                    return cwd
-    except OSError:
-        pass
-    return ""
-
-
-def discover(config, cache):
-    """Projects under the workspace that either agent has recorded a session in."""
-    workspace = Path(config["workspace"]).resolve()
-    roots = [("claude", config["claude_root"], "*/*.jsonl"),
-             ("codex", config["codex_root"], "**/rollout-*.jsonl")]
-    found = set()
-    for agent, root, pattern in roots:
-        if config["agents"] not in ("both", agent) or not root or not Path(root).is_dir():
-            continue
-        for path in Path(root).glob(pattern):
-            if path not in cache:
-                cwd = transcript_cwd(path, agent)
-                if not cwd:
-                    continue  # look again on the next scan
-                cache[path] = str(Path(cwd).resolve())
-            project = Path(cache[path])
-            if project.is_dir() and (project == workspace or workspace in project.parents):
-                found.add(str(project))
-    return found
-
-
-def watcher_command(config, project):
-    command = ENGINE + ["watch", "--project", project, "--agent", config["agents"],
-                        "--interval", str(config["interval"])]
+def watcher_command(config):
+    command = ENGINE + ["watch", "--agent", config["agents"], "--interval", str(config["interval"])]
     if config["claude_root"]:
         command += ["--claude-root", config["claude_root"]]
     if config["codex_root"]:
@@ -187,12 +154,12 @@ def watcher_command(config, project):
 
 
 def supervise(config):
-    if config["auto"]:
-        if not config["workspace"] or not Path(config["workspace"]).is_dir():
-            sys.exit("MEMORY_PROJECTS=auto needs WORKSPACE_DIR mounted at the same path")
-    for project in config["projects"]:
-        if not os.path.isabs(project) or not Path(project).is_dir():
-            sys.exit(f"project {project!r} is not an absolute directory inside the container; "
+    folders = config["projects"] + config["workspaces"]
+    if not folders:
+        sys.exit("set WORKSPACE_DIRS (or MEMORY_PROJECTS) to the folders to remember")
+    for folder in folders:
+        if not os.path.isabs(folder) or not Path(folder).is_dir():
+            sys.exit(f"{folder!r} is not an absolute directory inside the container; "
                      "mount it at the same path it has on the host")
     if config["ollama"]:
         log("waiting for Ollama")
@@ -200,60 +167,45 @@ def supervise(config):
         for name in dict.fromkeys((config["extract_model"], config["embed_model"])):
             ensure_model(name, config["pull_models"])
 
-    children = {}
+    child = None
     stopping = False
 
     def stop(*_):
         nonlocal stopping
         stopping = True
-        for child in children.values():
-            if child is not None and child.poll() is None:
-                child.terminate()
+        if child is not None and child.poll() is None:
+            child.terminate()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
-    projects = list(config["projects"])
-    failures, started_at, restart_at = {}, {}, {}
-    cache, next_scan = {}, 0.0
     mode = "rules + Ollama" if config["ollama"] else "rules only"
-    scope = f"every project under {config['workspace']}" if config["auto"] \
-        else f"{len(projects)} project(s)"
-    log(f"watching {scope}, agents={config['agents']}, mode={mode}")
+    for workspace in config["workspaces"]:
+        log(f"workspace {workspace}: each git repository or top-level folder is a project")
+    for project in config["projects"]:
+        log(f"project {project}")
+    log(f"agents={config['agents']}, mode={mode}")
+    failures, started_at, restart_at = 0, 0.0, 0.0
     while not stopping:
         now = time.monotonic()
-        if config["auto"] and now >= next_scan:
-            for project in sorted(discover(config, cache) - set(projects)):
-                projects.append(project)
-                log(f"found project {project}")
-            next_scan = now + config["discover_interval"]
-        for project in projects:
-            failures.setdefault(project, 0)
-            started_at.setdefault(project, 0.0)
-            restart_at.setdefault(project, 0.0)
-            child = children.get(project)
-            if child is not None and child.poll() is None:
-                continue  # still running
-            if child is not None:
-                # A watcher that ran for a while before failing starts its backoff again.
-                failures[project] = 1 if now - started_at[project] > 120 else failures[project] + 1
-                delay = min(60, 2 ** failures[project])
-                log(f"watcher for {project} exited with {child.returncode}; restarting in {delay}s")
-                restart_at[project] = now + delay
-                children[project] = None
-            elif now >= restart_at[project] and not stopping:
-                children[project] = subprocess.Popen(watcher_command(config, project))
-                started_at[project] = now
-                log(f"watcher started for {project}")
-        if all(child is not None and child.poll() is None for child in children.values()):
+        if child is not None and child.poll() is not None:
+            # A watcher that ran for a while before failing starts its backoff again.
+            failures = 1 if now - started_at > 120 else failures + 1
+            delay = min(60, 2 ** failures)
+            log(f"watcher exited with {child.returncode}; restarting in {delay}s")
+            restart_at, child = now + delay, None
+        if child is None and now >= restart_at and not stopping:
+            child = subprocess.Popen(watcher_command(config))
+            started_at = now
+            log("watcher started")
+        if child is not None and child.poll() is None:
             HEARTBEAT.touch()
         time.sleep(1)
-    for child in children.values():
-        if child is not None:
-            try:
-                child.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                child.kill()
+    if child is not None:
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
     log("stopped")
 
 
@@ -274,8 +226,8 @@ def main():
         return 0
     if args[0] == "mcp" and len(args) == 2 and not args[1].startswith("-"):
         if not Path(args[1]).is_dir():
-            sys.exit(f"project {args[1]!r} is not visible in the container; "
-                     "it must be inside WORKSPACE_DIR")
+            sys.exit(f"{args[1]!r} is not visible in the container; "
+                     "it must be inside one of WORKSPACE_DIRS")
         command = ENGINE + ["mcp", "--project", args[1]] + model_flags(config, watcher=False)
         if config["include_user"]:
             command.append("--include-user")
