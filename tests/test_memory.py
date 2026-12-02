@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 from local_memory.capture import ingest
 from local_memory.__main__ import main
-from local_memory.models import Ollama, ollama_address, rules
+from local_memory.models import Ollama, ollama_address, rules, same_claim
 from local_memory.projects import Scope, project_for
-from local_memory.store import Store
+from local_memory.store import SCHEMA, Store
 
 
 def line(record):
@@ -38,6 +38,7 @@ class MemoryTest(unittest.TestCase):
         self.other.mkdir()
         self.db = self.root / "data" / "memory.sqlite3"
         self.store = Store(self.db)
+        self.addCleanup(self.store.close)
         self.addCleanup(self.store.close)
         self.path = self.root / "transcript.jsonl"
         environment = patch.dict(os.environ)
@@ -331,6 +332,22 @@ class MemoryTest(unittest.TestCase):
                          [("database-engine", "For this repository, Postgres handles storage. [REDACTED]")])
         self.assertEqual(self.store.search(str(self.project), "example-private"), [])
 
+    def test_model_does_not_repeat_a_message_that_has_a_marker(self):
+        self.path.write_bytes(claude(
+            self.project, "Use Postgres SKIP LOCKED: it needs no new service and the job "
+            "commits with the order.\nDecision [email-queue]: Postgres SKIP LOCKED, not Redis.\n"
+            "Order emails are retried at most five times.", "assistant"))
+        model = Ollama("test-model")
+        reply = {"memories": [{"source": 1, "kind": "decision", "key": "queue"},
+                              {"source": 2, "kind": "note", "key": "retries"}]}
+        with patch.object(model, "identity", return_value="fixture"), patch.object(
+            model, "request", return_value={"message": {"content": json.dumps(reply)}},
+        ):
+            self.capture(extract=model.extract)
+        rows = self.store.db.execute("SELECT kind, key FROM memory ORDER BY id").fetchall()
+        self.assertEqual([tuple(row) for row in rows],
+                         [("decision", "email-queue"), ("note", "retries")])
+
     def test_ollama_keeps_distinct_facts_and_closes_tasks_by_key(self):
         self.path.write_bytes(
             claude(self.project, "TODO [index]: Add the index migration")
@@ -414,6 +431,127 @@ class MemoryTest(unittest.TestCase):
         for bad in ("https://example.com", "ftp://host:1", "http://host:1/api"):
             with self.assertRaises(ValueError):
                 ollama_address(bad)
+
+    # Real rows from a demo run: one user line, the reply that confirmed it,
+    # an earlier marker, and the answer a new session gave from memory.
+    MARKER = "Postgres with SELECT ... FOR UPDATE SKIP LOCKED, not Redis + BullMQ."
+    USER = ("send order-confirmation emails through a Postgres job table polled with SELECT ... "
+            "FOR UPDATE SKIP LOCKED instead of Redis and BullMQ, because we do not want to run "
+            "another service in production. Please just acknowledge this in one sentence, "
+            "no code changes.")
+    REPLY = ("Got it: order-confirmation emails go through a Postgres job table polled with "
+             "`SELECT ... FOR UPDATE SKIP LOCKED` instead of Redis and BullMQ, so production "
+             "doesn't need another service, and my saved notes already have this decision.")
+    FLIP = "Redis with BullMQ, not Postgres SKIP LOCKED."
+    WEBHOOK = "Use Postgres with SELECT ... FOR UPDATE SKIP LOCKED for webhook retries."
+
+    def test_same_claim_matches_restatements_but_not_changes(self):
+        for first, second in ((self.USER, self.REPLY), (self.MARKER, self.USER),
+                              (self.MARKER, self.REPLY)):
+            self.assertTrue(same_claim(first, second), (first, second))
+        for first, second in (
+            (self.MARKER, self.FLIP), (self.MARKER, self.WEBHOOK), (self.USER, self.WEBHOOK),
+            (self.USER, "Actually we decided to use Redis with BullMQ instead of Postgres"),
+            ("Use Postgres", "Use Postgres SKIP LOCKED for webhook retries"),
+            ("I prefer tabs over spaces", "I prefer spaces over tabs"),
+            ("Short JSON reports", "Short CSV reports"),
+            (self.USER, "Use SQLite in WAL mode for local storage."),
+        ):
+            self.assertFalse(same_claim(first, second), (first, second))
+
+    def remember(self, key, text, conversation, offset=0):
+        return self.store.record(str(self.project), None, "decision", key, text, "claude",
+                                 conversation, "t.jsonl", offset, f"2026-12-02T07:15:{offset:02d}")
+
+    def test_one_conversation_keeps_the_first_wording(self):
+        with self.store.transaction():
+            first = self.remember("df94f8aaa1e5d263cc76", self.USER, "claude:one", 1)
+            again = self.remember("order-confirmation-emails", self.REPLY, "claude:one", 2)
+            changed = self.remember("queue", "Actually we decided to use Redis with BullMQ "
+                                    "instead of Postgres", "claude:one", 3)
+            elsewhere = self.remember("email-queue", self.MARKER, "claude:two", 4)
+        self.assertEqual(again, first)
+        self.assertNotIn(changed, (first, elsewhere))
+        self.assertNotEqual(elsewhere, first)
+        # Manual entries are always stored as written.
+        self.assertNotEqual(self.store.add(str(self.project), None, "decision", "x", self.REPLY),
+                            first)
+
+    def test_retrieval_folds_restatements_and_keeps_contradictions(self):
+        with self.store.transaction():
+            marker = self.remember("email-queue", self.MARKER, "claude:one", 1)
+            user = self.remember("df94f8aaa1e5d263cc76", self.USER, "claude:two", 2)
+            webhook = self.remember("webhook", self.WEBHOOK, "claude:two", 3)
+            flip = self.remember("email-queue", self.FLIP, "claude:three", 4)
+        project = str(self.project)
+        decisions = self.store.recover(project)["decisions"]
+        self.assertEqual([d["id"] for d in decisions], [flip, webhook, user])
+        self.assertEqual(decisions[2]["duplicates"], [marker])
+        self.assertTrue(decisions[0]["conflict"])  # same key, opposite choice
+        hits = self.store.search(project, "Postgres Redis BullMQ SKIP LOCKED", limit=2)
+        self.assertEqual(len(hits), 2)
+        # The marker and the user line are one choice, so at most one of them is shown.
+        shown = [hit["id"] for hit in hits]
+        self.assertEqual(len(set(shown) & {marker, user}), 1 if set(shown) & {marker, user} else 0)
+        # A restatement under the same key is a repeat, not a conflict.
+        self.store.resolve(user)
+        with self.store.transaction():
+            self.remember("df94f8aaa1e5d263cc76", self.REPLY, "claude:four", 5)
+        (top,) = [d for d in self.store.recover(project)["decisions"] if self.USER in d["text"]
+                  or self.REPLY in d["text"]]
+        self.assertFalse(top["conflict"])
+
+    def test_answer_from_memory_is_not_captured_again(self):
+        tool = line({"type": "assistant", "cwd": str(self.project), "sessionId": "claude-1",
+                     "message": {"role": "assistant", "content": [{
+                         "type": "tool_use", "name": "mcp__local-memory__memory_search",
+                         "input": {"query": "email queue"}}]}})
+        result = line({"type": "user", "cwd": str(self.project), "sessionId": "claude-1",
+                       "message": {"role": "user", "content": [{
+                           "type": "tool_result", "content": "[...]"}]}})
+
+        def echo(messages):
+            # Stands in for a model that labels every assistant line a decision.
+            return rules(messages) + [(i, "decision", "echo", m["text"].splitlines()[0], False)
+                                      for i, m in enumerate(messages) if m["role"] == "assistant"]
+
+        self.path.write_bytes(claude(self.project, "Which queue did we pick?") + tool + result)
+        self.capture(extract=echo)
+        # The answer arrives in a later batch, after the cursor was saved.
+        with self.path.open("ab") as stream:
+            stream.write(claude(self.project, "Emails use a Postgres job table, not Redis.\n"
+                                "Decision [cache]: Keep Redis for the page cache", "assistant"))
+        self.capture(extract=echo)
+        texts = [d["text"] for d in self.store.recover(str(self.project))["decisions"]]
+        self.assertEqual(texts, ["Keep Redis for the page cache"])
+        # The next prompt starts a normal turn again.
+        with self.path.open("ab") as stream:
+            stream.write(claude(self.project, "Ok.") +
+                         claude(self.project, "Invoices go through S3 lifecycle rules.", "assistant"))
+        self.capture(extract=echo)
+        texts = [d["text"] for d in self.store.recover(str(self.project))["decisions"]]
+        self.assertIn("Invoices go through S3 lifecycle rules.", texts)
+
+    def test_version_one_database_gains_the_recall_column(self):
+        self.store.close()
+        old = self.root / "old.sqlite3"
+        fd = os.open(old, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        import sqlite3
+        db = sqlite3.connect(old)
+        db.executescript(SCHEMA.replace("    recall INTEGER NOT NULL DEFAULT 0,\n", "")
+                         + "PRAGMA user_version=1;")
+        db.execute("INSERT INTO cursor VALUES('s','*','i',5,'a','x','/')")
+        db.commit()
+        db.close()
+        upgraded = Store(old)
+        try:
+            self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(upgraded.cursor("s", "*")["recall"], 0)
+        finally:
+            upgraded.close()
+        self.store = Store(self.db)
+        self.addCleanup(self.store.close)
 
 
 if __name__ == "__main__":

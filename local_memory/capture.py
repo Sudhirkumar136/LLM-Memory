@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import ModelError, redact
+from .models import ModelError, redact, rules
 from .store import now
 
 LOG = logging.getLogger(__name__)
@@ -105,6 +105,9 @@ def observed_time(value, fallback):
     return fallback
 
 
+# A tool call to this memory server. The answer that follows repeats stored
+# memories, so it must not be captured as new ones.
+RECALL = re.compile(r"memory_(?:search|recover)")
 ALL_PROJECTS = "*"  # cursor key: one reader per transcript serves every project
 
 
@@ -135,6 +138,7 @@ def ingest(store, path, agent, scope, extract, seen=None):
         if (resume and resume["identity"] == identity and resume["offset"] <= info.st_size
                 and anchor(stream, resume["offset"]) == resume["anchor"]):
             offset, cwd, session = resume["offset"], resume["cwd"], resume["session"]
+        recall = bool(resume["recall"]) if offset and "recall" in resume.keys() else False
         start = offset
         stream.seek(offset)
         messages = []
@@ -160,10 +164,16 @@ def ingest(store, path, agent, scope, extract, seen=None):
             if clean and messages and messages[-1]["project"] != project:
                 break  # leave this line for the next batch, which belongs to its project
             offset, cwd, session = stream.tell(), next_cwd, next_session
+            if clean and role == "user":
+                recall = False  # a new prompt starts a new turn
+            elif not clean and (role != "user" or not text.strip()) and RECALL.search(
+                    json.dumps(record, ensure_ascii=False)):
+                recall = True
             if clean:
                 messages.append({"role": role, "text": clean[:MAX_TEXT], "offset": byte_offset,
                                  "project": project, "session": f"{agent}:{session}",
-                                 "time": observed_time(record.get("timestamp"), fallback)})
+                                 "time": observed_time(record.get("timestamp"), fallback),
+                                 "recall": recall and role == "assistant"})
                 if len(messages) >= MAX_MESSAGES:
                     break
         if offset == start:
@@ -171,6 +181,11 @@ def ingest(store, path, agent, scope, extract, seen=None):
         boundary = anchor(stream, offset)
 
     candidates = extract(messages) if messages else []
+    if any(message["recall"] for message in messages):
+        # In a reply built from recalled memories, keep only explicit markers.
+        explicit = {candidate[:4] for candidate in rules(messages)}
+        candidates = [candidate for candidate in candidates
+                      if not messages[candidate[0]]["recall"] or candidate[:4] in explicit]
     with store.transaction():
         # Two pollers may read the same batch. Only the first can advance this cursor.
         if store.cursor(source, ALL_PROJECTS) != previous:
@@ -185,10 +200,10 @@ def ingest(store, path, agent, scope, extract, seen=None):
             store.record(message["project"], None, kind, key, text, agent, message["session"],
                          source, message["offset"], message["time"], done)
         store.db.execute(
-            """INSERT INTO cursor VALUES(?,?,?,?,?,?,?) ON CONFLICT(source,project) DO UPDATE SET
+            """INSERT INTO cursor VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source,project) DO UPDATE SET
                identity=excluded.identity, offset=excluded.offset, anchor=excluded.anchor,
-               session=excluded.session, cwd=excluded.cwd""",
-            (source, ALL_PROJECTS, identity, offset, boundary, session, cwd),
+               session=excluded.session, cwd=excluded.cwd, recall=excluded.recall""",
+            (source, ALL_PROJECTS, identity, offset, boundary, session, cwd, int(recall)),
         )
     if seen is not None:
         for project in sorted({p for p in projects.values() if p} - seen):

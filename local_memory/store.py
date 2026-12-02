@@ -11,8 +11,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import redact
+from .models import redact, same_claim
 
+SCHEMA_VERSION = 2
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS memory (
     id INTEGER PRIMARY KEY,
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS cursor (
     source TEXT NOT NULL, project TEXT NOT NULL,
     identity TEXT NOT NULL, offset INTEGER NOT NULL,
     anchor TEXT NOT NULL, session TEXT NOT NULL, cwd TEXT NOT NULL,
+    recall INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(source, project)
 );
 CREATE TABLE IF NOT EXISTS checkpoint (
@@ -102,13 +104,22 @@ class Store:
         while True:
             try:
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
+                if version == SCHEMA_VERSION:
+                    return
                 if version == 1:
+                    # Version 2 remembers, per transcript, whether the agent is
+                    # answering from memory, so that answer is not stored again.
+                    self.db.executescript(
+                        "BEGIN IMMEDIATE;\n"
+                        "ALTER TABLE cursor ADD COLUMN recall INTEGER NOT NULL DEFAULT 0;\n"
+                        f"PRAGMA user_version={SCHEMA_VERSION};\nCOMMIT;"
+                    )
                     return
                 if version != 0:
                     raise ValueError("database schema version is unsupported")
                 self.db.execute("PRAGMA journal_mode=WAL")
                 self.db.executescript(
-                    "BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=1;\nCOMMIT;"
+                    "BEGIN IMMEDIATE;\n" + SCHEMA + f"\nPRAGMA user_version={SCHEMA_VERSION};\nCOMMIT;"
                 )
                 return
             except sqlite3.OperationalError as error:
@@ -173,6 +184,17 @@ class Store:
                     )
                 return item["id"]
 
+        if agent != "manual" and source_session:
+            # One conversation often states a choice twice, for example a user line
+            # and the reply that confirms it. Keep the first wording.
+            for earlier in self.db.execute(
+                """SELECT id, text FROM memory WHERE project=? AND session=? AND kind=?
+                   AND source_session=? AND state='active' ORDER BY id""",
+                (*group[:3], source_session),
+            ):
+                if same_claim(earlier["text"], text):
+                    return earlier["id"]
+
         added = self.db.execute(
             """INSERT INTO memory(project,session,kind,key,text,fingerprint,state,agent,
                    source_session,source,byte_offset,observed_at)
@@ -225,6 +247,35 @@ class Store:
              "reply": text if role == "assistant" else ""},
         )
 
+    def collapse(self, rows, limit):
+        """Fold restatements of one choice into the first (best-ranked) row.
+
+        Hidden rows stay stored and are listed under "duplicates" so nothing
+        becomes unreachable. Rows with the same key and different text are left
+        alone when they disagree, because that is a conflict to show."""
+        kept = []
+        for row in rows:
+            for hit, keeper in kept:
+                if (keeper["kind"] == row["kind"] and keeper["kind"] != "task"
+                        and keeper["project"] == row["project"]
+                        and keeper["session"] == row["session"]
+                        and same_claim(keeper["text"], row["text"])):
+                    hit["duplicates"].append(row["id"])
+                    break
+            else:
+                if len(kept) < limit:
+                    kept.append(({**self.present(row), "duplicates": []}, row))
+        for hit, row in kept:
+            if hit["conflict"]:
+                # A peer with the same key that says the same thing is not a conflict.
+                peers = self.db.execute(
+                    """SELECT text FROM memory WHERE project=? AND session=? AND kind=?
+                       AND key=? AND id!=? AND state='active'""",
+                    (row["project"], row["session"], row["kind"], row["key"], row["id"]),
+                )
+                hit["conflict"] = any(not same_claim(row["text"], peer["text"]) for peer in peers)
+        return [hit for hit, _ in kept]
+
     @staticmethod
     def present(row):
         hit = dict(row)
@@ -241,9 +292,10 @@ class Store:
                             ("preferences", "preference")):
             rows = self.db.execute(
                 f"""SELECT {FIELDS} FROM memory m WHERE {VISIBLE} AND m.kind=:kind
-                    ORDER BY m.observed_at DESC, m.id DESC LIMIT :limit""", {**params, "kind": kind},
+                    ORDER BY m.observed_at DESC, m.id DESC LIMIT :limit""",
+                {**params, "kind": kind, "limit": limit * 4},
             )
-            grouped[label] = [self.present(row) for row in rows]
+            grouped[label] = self.collapse(rows, limit)
         checkpoint = None
         if session or latest:
             checkpoint = self.db.execute(
@@ -308,13 +360,13 @@ class Store:
                 sorted(similar, reverse=True)[:params["candidates"]], start=1
             ):
                 scores[identifier] = scores.get(identifier, 0) + 1 / (60 + rank)
-        ordered = sorted(scores, key=lambda identifier: (-scores[identifier], -identifier))[:limit]
-        result = []
-        for identifier in ordered:
+        ordered = sorted(scores, key=lambda identifier: (-scores[identifier], -identifier))
+        rows = []
+        for identifier in ordered[:limit * 4]:
             row = self.db.execute(
                 f"SELECT {FIELDS} FROM memory m WHERE m.id=:id AND {VISIBLE}",
                 {**params, "id": identifier},
             ).fetchone()
             if row:
-                result.append(self.present(row))
-        return result
+                rows.append(row)
+        return self.collapse(rows, limit)

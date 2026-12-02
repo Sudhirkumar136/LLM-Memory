@@ -51,6 +51,57 @@ def text_key(text):
     return hashlib.sha256(" ".join(text.casefold().split()).encode()).hexdigest()[:20]
 
 
+# Words that carry no topic. A restatement keeps the topic words and drops these.
+FILLER = frozenset(
+    "a an the to of and or in on for with by is are was were be been it its this that "
+    "we i you our us so as at do does did not no but if then than into from about just "
+    "please use uses using used go goes going went got get gets via through all also "
+    "will would should can could must have has had my your their there here what which".split()
+)
+# "X instead of Y": X is the choice and Y is what was rejected. Only explicit
+# contrasts count. A plain "not" (as in "we do not want") is not a contrast.
+CONTRAST = re.compile(r"\binstead of\b|\brather than\b|,\s*not\b|\bover\b(?=\s+[a-z0-9])")
+CLAUSE_END = re.compile(r"[,.;:!?]|\b(?:because|so|since|as|which|but)\b")
+
+
+def topic_words(text):
+    return frozenset(word for word in re.findall(r"[a-z0-9]+", text)
+                     if len(word) > 1 and word not in FILLER)
+
+
+def claim(text):
+    """Split a statement into (chosen words, rejected words)."""
+    text = re.sub(r"[`*_>#]+", " ", text.casefold())
+    contrast = CONTRAST.search(text)
+    if not contrast:
+        return topic_words(text), frozenset()
+    rest = text[contrast.end():]
+    end = CLAUSE_END.search(rest)
+    return topic_words(text[:contrast.start()]), topic_words(rest[:end.start()] if end else rest)
+
+
+def _jaccard(a, b):
+    return len(a & b) / len(a | b) if a or b else 1.0
+
+
+def same_claim(first, second):
+    """True when two statements record the same choice in different words.
+
+    Two statements that pick opposite sides ("A, not B" and "B, not A") or the
+    same tool for a different purpose stay separate."""
+    (chosen_a, rejected_a), (chosen_b, rejected_b) = claim(first), claim(second)
+    if not chosen_a or not chosen_b or bool(rejected_a) != bool(rejected_b):
+        return False
+    if rejected_a and _jaccard(rejected_a, rejected_b) < 0.5:
+        return False
+    if _jaccard(chosen_a, chosen_b) >= 0.6:
+        return True
+    # A short statement can be a summary of a longer one, but only when both
+    # name what they rejected. "Use Postgres" alone is too vague to match.
+    smaller, larger = sorted((chosen_a, chosen_b), key=len)
+    return bool(rejected_a) and len(smaller) >= 4 and len(smaller & larger) / len(smaller) >= 0.9
+
+
 def prose_lines(text):
     fence = ""
     for line in text.splitlines():
@@ -184,7 +235,8 @@ class Ollama:
                     "Use task for clearly unfinished work, task_done for confirmed "
                     "completion, failure for a failure with its stated cause, and note "
                     "for other durable facts. Reuse a known task key for completion. "
-                    "Skip guesses, proposals, and partial progress. Return source numbers "
+                    "Skip guesses, proposals, partial progress, questions, requests, and "
+                    "summaries of what a memory or search tool returned. Return source numbers "
                     "and short stable topic keys. Example: if source 1 says 'This project "
                     "uses pnpm for package installs.', return "
                     '{"memories":[{"source":1,"kind":"decision","key":"package-manager"}]}. '
@@ -214,8 +266,9 @@ class Ollama:
             if done and not key:
                 continue
             kind = "task" if done else kind
-            if any(i == index and k == kind and (text in excerpt or excerpt in text)
-                   for i, k, _, text, _ in explicit):
+            # An explicit marker is the author's own summary of that message, so
+            # model picks of the same kind from the same message only repeat it.
+            if any(i == index and k == kind for i, k, _, _, _ in explicit):
                 continue
             baseline.append((index, kind, key or text_key(excerpt), excerpt, done))
         return baseline
