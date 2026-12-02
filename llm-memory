@@ -76,4 +76,21 @@ fi
 if [ "${1:-}" = "mcp" ] && [ $# -eq 1 ]; then
   set -- mcp "$(pwd -P)"
 fi
+# Folders are resolved on the host: the container does not share this shell's folder.
+count=$#
+expect=""
+while [ "$count" -gt 0 ]; do
+  arg="$1"; shift; count=$((count - 1))
+  case "$expect:$arg" in
+    path:*) [ -d "$arg" ] && arg="$(cd "$arg" && pwd -P)"; expect="" ;;
+    :--project|:--workspace) expect="path" ;;
+    :--project=*|:--workspace=*)
+      value="${arg#*=}"
+      [ -d "$value" ] && arg="${arg%%=*}=$(cd "$value" && pwd -P)" ;;
+  esac
+  set -- "$@" "$arg"
+done
+if [ "${1:-}" = "mcp" ] && [ $# -eq 2 ] && [ -d "$2" ]; then
+  set -- mcp "$(cd "$2" && pwd -P)"
+fi
 exec docker exec -i llm-memory llm-memory "$@"
