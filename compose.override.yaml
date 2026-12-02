@@ -1,0 +1,5 @@
+# Loaded automatically when you run compose from a clone of the repository:
+# builds the memory image from the local source instead of pulling it.
+services:
+  memory:
+    build: .

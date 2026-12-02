@@ -1,0 +1,46 @@
+# Everything runs in containers: Python, SQLite (FTS5), Ollama and its models.
+# The host needs only Docker. Create .env (see .env.example), then:
+#   docker compose up -d
+# Update to the latest image: docker compose pull && docker compose up -d
+name: llm-memory
+
+services:
+  ollama:
+    image: ollama/ollama:0.40.19
+    container_name: llm-memory-ollama
+    environment:
+      OLLAMA_NO_CLOUD: "1"            # never send model calls to Ollama's cloud
+    volumes:
+      - ollama-models:/root/.ollama   # downloaded models survive restarts
+    # No published port: only the memory container can reach Ollama.
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  memory:
+    image: ghcr.io/sudhirkumar136/llm-memory:${LLM_MEMORY_VERSION:-latest}
+    container_name: llm-memory
+    env_file: .env
+    environment:
+      OLLAMA_HOST: ollama:11434
+      MEMORY_WORKSPACE: ${WORKSPACE_DIR}
+      MEMORY_CLAUDE_ROOT: ${CLAUDE_DIR:-${HOME}/.claude}/projects
+      MEMORY_CODEX_ROOT: ${CODEX_DIR:-${HOME}/.codex}/sessions
+    volumes:
+      # Agent transcripts and projects, read-only, at the same paths as on the host.
+      - ${CLAUDE_DIR:-${HOME}/.claude}:${CLAUDE_DIR:-${HOME}/.claude}:ro
+      - ${CODEX_DIR:-${HOME}/.codex}:${CODEX_DIR:-${HOME}/.codex}:ro
+      - ${WORKSPACE_DIR:?set WORKSPACE_DIR in .env}:${WORKSPACE_DIR}:ro
+      - memory-data:/data             # the SQLite memory store
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+volumes:
+  ollama-models:
+  memory-data:

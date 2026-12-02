@@ -1,0 +1,14 @@
+#!/bin/sh
+# Run a memory command inside the running container; the host needs only Docker.
+#   ./llm-memory search --project /abs/path "query"
+#   ./llm-memory recover --project /abs/path --latest-session
+#   ./llm-memory mcp [/abs/path]   MCP server; without a path it uses the current folder,
+#                                  so one registration serves every project.
+if ! docker inspect -f '{{.State.Running}}' llm-memory 2>/dev/null | grep -q true; then
+  echo "llm-memory: the container is not running; start it with: docker compose up -d" >&2
+  exit 1
+fi
+if [ "$1" = "mcp" ] && [ $# -eq 1 ]; then
+  set -- mcp "$(pwd -P)"
+fi
+exec docker exec -i llm-memory llm-memory "$@"
