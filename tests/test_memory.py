@@ -567,6 +567,46 @@ class MemoryTest(unittest.TestCase):
                          ["We use pnpm.", "Tests use Vitest."])
         self.assertEqual(list(statements("Poll with SELECT ... FOR UPDATE SKIP LOCKED.")),
                          ["Poll with SELECT ... FOR UPDATE SKIP LOCKED."])
+        for statement in ("Search results are cached for an hour.", "Recall is measured at 5.",
+                          "Find-and-replace runs before formatting.",
+                          "The local_memory package has no dependencies.",
+                          "Answer caching is per user."):
+            self.assertEqual(list(statements(statement)), [statement])
+
+    def test_tool_listings_do_not_count_as_answering_from_memory(self):
+        listing = line({"type": "attachment", "cwd": str(self.project), "sessionId": "claude-1",
+                        "attachment": {"tools": ["mcp__local-memory__memory_search",
+                                                 "mcp__local-memory__memory_recover"]}})
+        tool_search = line({"type": "assistant", "cwd": str(self.project), "sessionId": "claude-1",
+                            "message": {"role": "assistant", "content": [{
+                                "type": "tool_use", "name": "ToolSearch",
+                                "input": {"query": "select:mcp__local-memory__memory_search"}}]}})
+
+        def every_reply(messages):
+            return [(i, "decision", "reply", m["text"], False)
+                    for i, m in enumerate(messages) if m["role"] == "assistant"]
+
+        self.path.write_bytes(claude(self.project, "Pick a queue.") + listing + tool_search
+                              + claude(self.project, "Emails go through a Postgres job table.",
+                                       "assistant"))
+        self.capture(extract=every_reply)
+        self.assertEqual([d["text"] for d in self.store.recover(str(self.project))["decisions"]],
+                         ["Emails go through a Postgres job table."])
+
+    def test_codex_memory_calls_are_recognised(self):
+        from local_memory.capture import calls_memory
+        self.assertTrue(calls_memory({"type": "event_msg", "payload": {
+            "type": "item_completed", "item": {"type": "McpToolCall", "server": "local_memory",
+                                               "tool": "memory_search"}}}, "codex"))
+        self.assertTrue(calls_memory({"type": "response_item", "payload": {
+            "type": "custom_tool_call", "name": "exec",
+            "input": "await tools.mcp__local_memory__memory_recover({})"}}, "codex"))
+        self.assertFalse(calls_memory({"type": "response_item", "payload": {
+            "type": "custom_tool_call_output", "output": "mcp__local_memory__memory_search"}},
+            "codex"))
+        self.assertFalse(calls_memory({"type": "event_msg", "payload": {
+            "type": "item_completed", "item": {"type": "CommandExecution",
+                                               "command": ["grep", "memory_search"]}}}, "codex"))
 
     def test_model_task_needs_work_to_do(self):
         self.path.write_bytes(claude(self.project, "Order volume is low, so polling is cheap.\n"

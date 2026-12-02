@@ -109,11 +109,14 @@ class Store:
                 if version == 1:
                     # Version 2 remembers, per transcript, whether the agent is
                     # answering from memory, so that answer is not stored again.
-                    self.db.executescript(
-                        "BEGIN IMMEDIATE;\n"
-                        "ALTER TABLE cursor ADD COLUMN recall INTEGER NOT NULL DEFAULT 0;\n"
-                        f"PRAGMA user_version={SCHEMA_VERSION};\nCOMMIT;"
-                    )
+                    # The watcher and an MCP server can open the file at once:
+                    # check the version again while holding the write lock.
+                    self.db.execute("BEGIN IMMEDIATE")
+                    if self.db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                        self.db.execute(
+                            "ALTER TABLE cursor ADD COLUMN recall INTEGER NOT NULL DEFAULT 0")
+                        self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                    self.db.execute("COMMIT")
                     return
                 if version != 0:
                     raise ValueError("database schema version is unsupported")

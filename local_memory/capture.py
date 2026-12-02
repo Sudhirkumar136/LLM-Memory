@@ -107,17 +107,41 @@ def observed_time(value, fallback):
 
 # A tool call to this memory server. The answer that follows repeats stored
 # memories, so it must not be captured as new ones.
-RECALL = re.compile(r"memory_(?:search|recover)")
+RECALL_TOOL = re.compile(r"(?:^|__)memory_(?:search|recover)$")
+RECALL_CODE = re.compile(r"__memory_(?:search|recover)\s*\(")
 
 
-def next_recall(recall, record, role, text, clean):
+def calls_memory(record, agent):
+    """True only for an actual call to memory_search or memory_recover. Tool
+    listings, attachments and request metadata also name the tools; they are
+    not calls."""
+    if agent == "claude":
+        content = object_dict(record.get("message")).get("content")
+        return record.get("type") == "assistant" and isinstance(content, list) and any(
+            isinstance(block, dict) and block.get("type") == "tool_use"
+            and isinstance(block.get("name"), str) and RECALL_TOOL.search(block["name"])
+            for block in content)
+    payload = object_dict(record.get("payload"))
+    if record.get("type") == "event_msg":
+        item = object_dict(payload.get("item"))
+        return (payload.get("type") in ("item_started", "item_completed")
+                and item.get("type") == "McpToolCall"
+                and isinstance(item.get("tool"), str) and bool(RECALL_TOOL.search(item["tool"])))
+    if record.get("type") == "response_item" and payload.get("type") in (
+            "function_call", "custom_tool_call", "mcp_tool_call"):
+        name = payload.get("name")
+        if isinstance(name, str) and RECALL_TOOL.search(name):
+            return True
+        code = payload.get("input") or payload.get("arguments")
+        return isinstance(code, str) and bool(RECALL_CODE.search(code))
+    return False
+
+
+def next_recall(recall, record, agent, role, clean):
     """Whether the agent is answering from memory after this record."""
     if clean and role == "user":
         return False  # a new prompt starts a new turn
-    if not clean and (role != "user" or not text.strip()) and RECALL.search(
-            json.dumps(record, ensure_ascii=False)):
-        return True
-    return recall
+    return recall or calls_memory(record, agent)
 
 
 def recalled_offsets(path, agent):
@@ -131,7 +155,7 @@ def recalled_offsets(path, agent):
                 return offsets
             cwd, session, role, text = parse(record, agent, cwd, session)
             clean = text.strip() if isinstance(text, str) and not CONTROL_TEXT.search(text or "") else ""
-            recall = next_recall(recall, record, role, text or "", clean)
+            recall = next_recall(recall, record, agent, role, clean)
             if clean and role == "assistant" and recall:
                 offsets[byte_offset] = redact(clean)
 
@@ -234,7 +258,7 @@ def ingest(store, path, agent, scope, extract, seen=None):
             if clean and messages and messages[-1]["project"] != project:
                 break  # leave this line for the next batch, which belongs to its project
             offset, cwd, session = stream.tell(), next_cwd, next_session
-            recall = next_recall(recall, record, role, text, clean)
+            recall = next_recall(recall, record, agent, role, clean)
             if clean:
                 messages.append({"role": role, "text": clean[:MAX_TEXT], "offset": byte_offset,
                                  "project": project, "session": f"{agent}:{session}",

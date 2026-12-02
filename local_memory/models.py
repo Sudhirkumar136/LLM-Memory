@@ -128,14 +128,21 @@ def same_claim(first, second):
 
 
 # A sentence that asks the agent for something is a request, not a memory.
+# Verbs that also start ordinary statements ("Search results are cached") count
+# only when followed by words that make them an instruction.
 REQUEST = re.compile(
     r"(?:please\s+)?(?:(?:can|could|would|will) you|do we|did we|does it|is there|are there"
-    r"|should (?:we|i)|find|choose|pick|compare|recommend|suggest|explain|tell me|show me"
-    r"|quote|answer|summari[sz]e|describe|look up|search|recall|remind me|let me know)\b",
+    r"|should (?:we|i)|tell me|show me|remind me|let me know|look up"
+    r"|(?:explain|describe|summari[sz]e|compare|recommend|suggest|quote)\s+(?:the|this|that|it|"
+    r"what|which|how|why|whether|me|us|your|our|a|an|between|both|each|in)"
+    r"|(?:find|search|recall|check)\s+(?:out|for|which|what|where|how|whether|me|us)"
+    r"|(?:choose|pick|decide)\s+(?:between|one|which|whether)"
+    r"|answer\s+(?:in|with|briefly|only|the|this|my|these))\b",
     re.IGNORECASE,
 )
-# Talk about this memory server describes the tool, not the project.
-MEMORY_TALK = re.compile(r"memory_(?:search|recover)|local[-_]memory", re.IGNORECASE)
+# Talk about this memory server's tools describes the tool, not the project.
+MEMORY_TALK = re.compile(r"memory_(?:search|recover)|local-memory (?:mcp|tool|server)",
+                         re.IGNORECASE)
 SENTENCE_END = re.compile(r"(?<=[^.][.!?])\s+(?=[\"'(\[`*]?[A-Z])")
 
 
