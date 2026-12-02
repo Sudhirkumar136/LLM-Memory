@@ -115,6 +115,31 @@ Add `--ollama` to each MCP command for hybrid retrieval. Override model tags wit
 
 If the query model is unavailable, retrieval falls back to FTS5. If the extraction model is unavailable, the watcher keeps its cursor at the failed batch and retries. Restart in the default rules-only mode to process the backlog without Ollama. Semantic indexing backfills stored memories when enabled. Model-based extraction applies to records ingested while it is enabled. To extract from the beginning of historical transcripts without changing your existing store, pass a separate leading `--db` path to the watcher, CLI, and MCP clients. [Ollama local-only mode](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features) · [Qwen2.5 1.5B](https://ollama.com/library/qwen2.5:1.5b) · [EmbeddingGemma](https://ollama.com/library/embeddinggemma)
 
+## Run with Docker
+
+The image is Python 3.12 plus this repository, with no other packages. Build it and check it:
+
+```sh
+docker build -t llm-memory .
+docker run --rm --entrypoint python llm-memory examples/demo.py
+```
+
+Mount the transcript folders read-only, mount the project at the **same absolute path** it has on the host (the engine matches transcripts by that path), and keep the database in a private host folder:
+
+```sh
+mkdir -m 700 -p ~/.llm-memory
+PROJECT="/absolute/path/to/your/project"
+docker run --rm -i \
+  -v ~/.claude:"$HOME/.claude":ro -v ~/.codex:"$HOME/.codex":ro \
+  -v "$PROJECT":"$PROJECT" -v ~/.llm-memory:/data \
+  llm-memory watch --project "$PROJECT" \
+  --claude-root "$HOME/.claude/projects" --codex-root "$HOME/.codex/sessions"
+```
+
+Use the same `docker run -i … llm-memory mcp --project "$PROJECT"` command (with the project and `/data` mounts) as the MCP server command in Claude Code or Codex. For Ollama mode, run Ollama on the host and add `-e OLLAMA_HOST=host.docker.internal:11434` to each container, plus `--ollama`.
+
+Outside Docker, `OLLAMA_HOST` is optional and defaults to `127.0.0.1:11434`.
+
 ## Architecture and tradeoffs
 
 ```mermaid

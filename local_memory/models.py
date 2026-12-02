@@ -3,8 +3,22 @@
 import hashlib
 import http.client
 import json
+import os
 import re
 import textwrap
+from urllib.parse import urlsplit
+
+
+def ollama_address(value=None):
+    """Read OLLAMA_HOST as host[:port] or http://host[:port]; default to loopback."""
+    value = (value if value is not None else os.environ.get("OLLAMA_HOST", "")).strip()
+    if not value:
+        return "127.0.0.1", 11434
+    parts = urlsplit(value if "://" in value else "http://" + value)
+    if parts.scheme != "http" or not parts.hostname or parts.path not in ("", "/"):
+        raise ValueError("OLLAMA_HOST must look like host:port or http://host:port")
+    return parts.hostname, parts.port or 11434
+
 
 EXTRACT_MODEL = "qwen2.5:1.5b"
 EMBED_MODEL = "embeddinggemma"
@@ -90,7 +104,8 @@ class Ollama:
 
     @staticmethod
     def request(path, data=None, timeout=45):
-        connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout)
+        host, port = ollama_address()
+        connection = http.client.HTTPConnection(host, port, timeout=timeout)
         try:
             payload = json.dumps(data) if data is not None else None
             connection.request("POST" if payload else "GET", path, payload,
@@ -103,7 +118,7 @@ class Ollama:
                 raise ModelError("invalid response from local Ollama")
             return body
         except (OSError, http.client.HTTPException, ValueError) as error:
-            raise ModelError("cannot use local Ollama at 127.0.0.1:11434 "
+            raise ModelError(f"cannot use local Ollama at {host}:{port} "
                              f"({error.__class__.__name__})") from error
         finally:
             connection.close()

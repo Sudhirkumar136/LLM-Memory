@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from local_memory.capture import ingest
 from local_memory.__main__ import main
-from local_memory.models import Ollama, rules
+from local_memory.models import Ollama, ollama_address, rules
 from local_memory.store import Store
 
 
@@ -293,6 +293,16 @@ class MemoryTest(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertEqual(result["retrieval"], "hybrid")
         self.assertIn(decision, [hit["text"] for hit in result["matches"]])
+
+
+    def test_ollama_address_defaults_to_loopback_and_reads_env(self):
+        self.assertEqual(ollama_address(""), ("127.0.0.1", 11434))
+        self.assertEqual(ollama_address("host.docker.internal:11434"),
+                         ("host.docker.internal", 11434))
+        self.assertEqual(ollama_address("http://127.0.0.1:9999"), ("127.0.0.1", 9999))
+        for bad in ("https://example.com", "ftp://host:1", "http://host:1/api"):
+            with self.assertRaises(ValueError):
+                ollama_address(bad)
 
 
 if __name__ == "__main__":
