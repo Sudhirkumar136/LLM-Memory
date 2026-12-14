@@ -631,6 +631,27 @@ class MemoryTest(unittest.TestCase):
                          ("send-order-emails-postgres-job-table",
                           "send order emails through a Postgres job table."))
 
+    def test_batch_that_keeps_timing_out_falls_back_to_rules(self):
+        from local_memory.models import ModelError
+        self.path.write_bytes(claude(self.project, "Decision [db]: SQLite in WAL mode"))
+
+        def slow(messages):
+            raise ModelError("cannot use local Ollama (TimeoutError)", timed_out=True)
+
+        def down(messages):
+            raise ModelError("cannot use local Ollama (ConnectionRefusedError)")
+
+        with self.assertRaises(ModelError):
+            self.capture(extract=down)
+        with self.assertRaises(ModelError):
+            self.capture(extract=down)
+        with self.assertRaises(ModelError):
+            self.capture(extract=slow)
+        self.assertEqual(self.store.recover(str(self.project))["decisions"], [])
+        self.capture(extract=slow)  # second timeout on the same batch
+        self.assertEqual([d["text"] for d in self.store.recover(str(self.project))["decisions"]],
+                         ["SQLite in WAL mode"])
+
     def test_long_lines_split_between_sentences(self):
         first = "Postgres polling handles the low volume easily. " * 6
         text = first + "BullMQ's extra throughput isn't worth running Redis."

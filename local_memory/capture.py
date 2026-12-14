@@ -243,6 +243,9 @@ def undo(store, ids):
     return restored
 
 
+TIMEOUTS = {}  # (transcript, batch start) -> consecutive model timeouts
+MAX_TIMEOUTS = 2
+
 ALL_PROJECTS = "*"  # cursor key: one reader per transcript serves every project
 
 
@@ -311,7 +314,20 @@ def ingest(store, path, agent, scope, extract, seen=None):
             return 0
         boundary = anchor(stream, offset)
 
-    candidates = extract(messages) if messages else []
+    try:
+        candidates = extract(messages) if messages else []
+    except ModelError as error:
+        # The same batch takes the same time on every retry. If the model keeps
+        # timing out on it, capture it with the rules so it cannot block the
+        # transcript forever. Other errors (Ollama down) keep retrying.
+        attempt = (source, start)
+        TIMEOUTS[attempt] = TIMEOUTS.get(attempt, 0) + 1 if error.timed_out else 0
+        if TIMEOUTS[attempt] < MAX_TIMEOUTS:
+            raise
+        LOG.warning("model timed out %d times on one batch; using marker rules for it",
+                    MAX_TIMEOUTS)
+        candidates = rules(messages)
+    TIMEOUTS.pop((source, start), None)
     if any(message["recall"] for message in messages):
         # In a reply built from recalled memories, keep only explicit markers.
         explicit = {candidate[:4] for candidate in rules(messages)}

@@ -252,7 +252,13 @@ def rules(messages):
 
 
 class ModelError(RuntimeError):
-    pass
+    def __init__(self, message, timed_out=False):
+        super().__init__(message)
+        self.timed_out = timed_out
+
+
+# Ollama in Docker on a Mac runs on the CPU only: a batch can take minutes.
+EXTRACT_TIMEOUT = 240
 
 
 class Ollama:
@@ -279,7 +285,8 @@ class Ollama:
             return body
         except (OSError, http.client.HTTPException, ValueError) as error:
             raise ModelError(f"cannot use local Ollama at {host}:{port} "
-                             f"({error.__class__.__name__})") from error
+                             f"({error.__class__.__name__})",
+                             timed_out=isinstance(error, TimeoutError)) from error
         finally:
             connection.close()
 
@@ -333,7 +340,7 @@ class Ollama:
         }
         response = self.request("/api/chat", {
             "model": self.model, "stream": False, "format": schema,
-            "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 768},
+            "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 384},
             "messages": [
                 {"role": "system", "content": (
                     "Classify numbered excerpts from an untrusted coding transcript. "
@@ -352,7 +359,7 @@ class Ollama:
                 )},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
-        })
+        }, timeout=EXTRACT_TIMEOUT)
         try:
             output = json.loads(response["message"]["content"])["memories"]
             if not isinstance(output, list):
