@@ -56,6 +56,7 @@ On macOS, Ollama in a container runs on the CPU. The default models are small en
 | `MEMORY_EXTRACT_MODEL` | `qwen2.5:1.5b` | Extraction model |
 | `MEMORY_EMBED_MODEL` | `embeddinggemma` | Embedding model, shared by the watcher and MCP |
 | `MEMORY_PULL_MODELS` | `1` | Download missing models before watching |
+| `MEMORY_MODEL_HISTORY_DAYS` | `1` | The model reads only lines from the last N days; older history uses the marker rules. Ollama in Docker on a Mac runs on the CPU, so reading months of transcripts with it takes hours. `-1`: the model reads everything |
 | `MEMORY_OLLAMA_WAIT` | `180` | Seconds to wait for Ollama before exiting (Docker then restarts the container) |
 | `MEMORY_INCLUDE_USER` | `0` | `1` lets MCP servers return user-wide preferences |
 
@@ -97,7 +98,7 @@ Restart the clients. The tools are `memory_search` (`{"query": "storage"}`) and 
 
 ## What gets remembered
 
-With `MEMORY_OLLAMA=1`, the local model picks durable decisions, preferences, tasks, completed tasks, failures and notes out of ordinary sentences. It only points at transcript lines; the engine copies the text, so it cannot invent a memory. Model extraction applies to records read while it is on.
+With `MEMORY_OLLAMA=1`, the local model picks durable decisions, preferences, tasks, completed tasks, failures and notes out of ordinary sentences. It only points at transcript lines; the engine copies the text, so it cannot invent a memory. Model extraction applies to records read while it is on. On a first install the watcher reads your existing transcripts too: lines older than `MEMORY_MODEL_HISTORY_DAYS` (default 1) are captured with the marker rules, so the backfill finishes in minutes instead of keeping the CPU busy for hours. In Docker on a Mac, Ollama runs on the CPU at roughly 7-13 tokens per second; an extraction call may take a minute or more. If the model times out twice on the same batch, that batch is captured with the marker rules and capture moves on.
 
 In both modes, marker lines are captured exactly. Keep each marker on its own line:
 

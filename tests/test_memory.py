@@ -377,7 +377,8 @@ class MemoryTest(unittest.TestCase):
         with patch.object(sys, "argv", args), patch("local_memory.__main__.monitor") as monitor:
             self.assertEqual(main(), 0)
         extractor, embedder = monitor.call_args.args[3:5]
-        self.assertEqual(extractor.__self__.model, "custom:3b")
+        self.assertEqual(extractor.extract.__self__.model, "custom:3b")
+        self.assertEqual(extractor.days, 1)
         self.assertEqual(embedder.model, "embeddinggemma:latest")
 
     def test_ollama_cli_extracts_indexes_and_retrieves_by_meaning(self):
@@ -651,6 +652,40 @@ class MemoryTest(unittest.TestCase):
         self.capture(extract=slow)  # second timeout on the same batch
         self.assertEqual([d["text"] for d in self.store.recover(str(self.project))["decisions"]],
                          ["SQLite in WAL mode"])
+
+    def test_old_history_uses_rules_and_recent_lines_use_the_model(self):
+        from local_memory.capture import RecentModel
+        calls = []
+
+        def model(messages):
+            calls.append(len(messages))
+            return []
+
+        recent = RecentModel(model, 1)
+        old = [{"role": "user", "text": "Decision [db]: SQLite", "time": "2020-01-01T00:00:00.000000+00:00"}]
+        self.assertEqual([c[2] for c in recent(old)], ["db"])
+        self.assertEqual(calls, [])
+        recent([{"role": "user", "text": "hello", "time": "2999-01-01T00:00:00.000000+00:00"}])
+        self.assertEqual(calls, [1])
+        RecentModel(model, -1)(old)
+        self.assertEqual(calls, [1, 1])
+
+    def test_one_failing_transcript_does_not_stop_the_others(self):
+        from local_memory.capture import scan
+        from local_memory.models import ModelError
+        root = self.root / "claude"
+        for name, text in (("a", "Decision [x]: first"), ("b", "Decision [y]: second")):
+            (root / name).mkdir(parents=True)
+            (root / name / "t.jsonl").write_bytes(claude(self.project, text, session=name))
+
+        def flaky(messages):
+            if "first" in messages[0]["text"]:
+                raise ModelError("cannot use local Ollama (ConnectionResetError)")
+            return rules(messages)
+
+        self.assertTrue(scan(self.store, self.scope, [("claude", root)], flaky))
+        self.assertEqual([d["text"] for d in self.store.recover(str(self.project))["decisions"]],
+                         ["second"])
 
     def test_long_lines_split_between_sentences(self):
         first = "Postgres polling handles the low volume easily. " * 6

@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .models import HASH_KEY, ModelError, prose_lines, redact, rules, same_claim, statements, text_key
@@ -360,7 +360,9 @@ def ingest(store, path, agent, scope, extract, seen=None):
 
 
 def scan(store, scope, roots, extract, seen=None):
-    progressed = 0
+    """One batch from every transcript. A model error on one transcript does not
+    stop the others; it is raised only if nothing else moved."""
+    progressed, failure = 0, None
     for agent, root in roots:
         pattern = "*/*.jsonl" if agent == "claude" else "**/rollout-*.jsonl"
         for path in sorted(root.glob(pattern)):
@@ -368,7 +370,31 @@ def scan(store, scope, roots, extract, seen=None):
                 progressed += ingest(store, path, agent, scope, extract, seen)
             except OSError as error:
                 LOG.warning("transcript read failed (%s)", error.__class__.__name__)
+            except ModelError as error:
+                failure = failure or error
+    if failure and not progressed:
+        raise failure
+    if failure:
+        LOG.warning("capture will retry a batch: %s", failure)
     return progressed
+
+
+class RecentModel:
+    """Use the model for recent lines and the marker rules for older history.
+
+    On a first install the watcher reads every past transcript. With Ollama on
+    the CPU that can take many hours, so lines older than the window are
+    captured with the fast rules instead."""
+
+    def __init__(self, extract, days):
+        self.extract, self.days = extract, days
+        self.cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(
+            timespec="microseconds")
+
+    def __call__(self, messages):
+        if self.days >= 0 and all(message["time"] < self.cutoff for message in messages):
+            return rules(messages)
+        return self.extract(messages)
 
 
 def monitor(store, scope, roots, extract, embedder, interval, once):

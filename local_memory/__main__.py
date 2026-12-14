@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from .capture import monitor, tidy, undo
+from .capture import RecentModel, monitor, tidy, undo
 from .mcp import semantic_query, serve
 from .projects import Scope
 from .models import EMBED_MODEL, EXTRACT_MODEL, ModelError, Ollama, rules
@@ -46,6 +46,10 @@ def main():
     watch.add_argument("--ollama", action="store_true", help="enable local extraction and embeddings")
     watch.add_argument("--extract-model", help="optional local Ollama chat model")
     watch.add_argument("--embed-model", help="optional local Ollama embedding model")
+    watch.add_argument("--model-history-days", type=float,
+                       default=float(os.environ.get("MEMORY_MODEL_HISTORY_DAYS") or 1),
+                       help="use the model only for lines from the last N days; older lines "
+                            "use the marker rules (-1: always use the model)")
 
     for name, help_text in (
         ("search", "find relevant memory"), ("recover", "recover unfinished work"),
@@ -123,7 +127,8 @@ def main():
                 ("claude", args.claude_root), ("codex", args.codex_root),
             ) if args.agent in ("both", agent)]
             extraction_model = args.extract_model or (EXTRACT_MODEL if use_ollama else None)
-            extractor = Ollama(extraction_model).extract if extraction_model else rules
+            extractor = (RecentModel(Ollama(extraction_model).extract, args.model_history_days)
+                         if extraction_model else rules)
             monitor(store, scope, roots, extractor, embedder, args.interval, args.once)
             return 0
         if args.command == "mcp":
