@@ -745,7 +745,7 @@ class MemoryTest(unittest.TestCase):
         manual = self.store.add(project, None, "decision", "e", "Should we shard later?")
         preview = tidy(self.store, apply=False)
         reasons = {item["id"]: item["reason"] for item in preview}
-        self.assertEqual(reasons, {echo: "answer from memory", first: "request after the statement",
+        self.assertEqual(reasons, {echo: "answer from memory or progress narration", first: "request after the statement",
                                    repeat: "repeat in one conversation",
                                    request: "request or question"})
         self.assertEqual(len(self.store.recover(project, limit=10)["decisions"]), 5)

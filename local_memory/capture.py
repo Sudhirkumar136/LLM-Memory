@@ -207,7 +207,7 @@ def tidy(store, apply=True):
         if answer is not None and not any(
                 " ".join(quote.split()) == row["text"]
                 for _, _, _, quote, _ in rules([{"role": "assistant", "text": answer}])):
-            reason = "answer from memory"
+            reason = "answer from memory or progress narration"
         elif row["kind"] != "task" and not parts:
             reason = "request or question"
         elif row["kind"] != "task" and any(same_claim(earlier["text"], statement)
