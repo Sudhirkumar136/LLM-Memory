@@ -24,6 +24,7 @@ def ollama_address(value=None):
 EXTRACT_MODEL = "qwen2.5:1.5b"
 EMBED_MODEL = "embeddinggemma"
 MODEL_KINDS = ("decision", "preference", "task", "task_done", "note", "failure")
+AGENT_MODEL_KINDS = ("task_done", "failure")  # what the model may take from agent replies
 
 SECRET = re.compile(
     r"(?i)\b(?:api[_ -]?key|access[_ -]?token|password|secret)\s*[:=]\s*"
@@ -174,9 +175,15 @@ TASK_WORDS = re.compile(
     r"set up|wire|hook up|clean up|ship|release|review|verify|handle)\b", re.IGNORECASE)
 
 
+SHELL_PROMPT = re.compile(r"^\S+@\S+[^%$#\n]{0,200}[%$#]\s")  # pasted terminal output
+
+
 def is_request(sentence):
+    """A question, a request to the agent, talk about the memory tools, or a
+    pasted shell prompt: text that is not a statement worth remembering."""
     words = sentence.strip().lstrip("*_>\"'`(- ").strip()
-    return words.endswith("?") or bool(REQUEST.match(words) or MEMORY_TALK.search(words))
+    return words.endswith("?") or bool(REQUEST.match(words) or MEMORY_TALK.search(words)
+                                       or SHELL_PROMPT.match(words))
 
 
 def statements(line):
@@ -253,6 +260,10 @@ def rules(messages):
             label, key, quote = match.groups()
             label = label.lower()
             if label == "preference" and message["role"] != "user":
+                continue
+            # Agents start ordinary sentences with "Note:". From an agent, only a
+            # keyed note ("Note [key]: ...") is a deliberate marker.
+            if label == "note" and not key and message["role"] != "user":
                 continue
             if label in {"todo", "done"} and not key:
                 continue
@@ -384,7 +395,10 @@ class Ollama:
             if type(source) is not int or not 1 <= source <= len(excerpts) or kind not in MODEL_KINDS:
                 continue
             index, excerpt = excerpts[source - 1]
-            if kind == "preference" and messages[index]["role"] != "user":
+            # Decisions, preferences, notes and open tasks come from the user. The
+            # small model labels nearly every line of an agent's report a
+            # decision, so from the agent it may only close tasks or record failures.
+            if messages[index]["role"] != "user" and kind not in AGENT_MODEL_KINDS:
                 continue
             key = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:60] if isinstance(key, str) else ""
             done = kind == "task_done"

@@ -19,8 +19,11 @@ MAX_MESSAGES = 8
 MAX_TEXT = 1800
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CONTROL_TEXT = re.compile(
-    r"<\s*(?:environment_context|system-reminder|user_instructions|local_memory)"
-    r"(?:\s|>)|^# AGENTS\.md instructions", re.MULTILINE | re.IGNORECASE,
+    r"<\s*(?:environment_context|system-reminder|user_instructions|local_memory"
+    r"|command-(?:name|message|args)|local-command-(?:stdout|stderr|caveat)"
+    r"|task-notification|bash-(?:input|stdout|stderr))"
+    r"(?:\s|>)|^# AGENTS\.md instructions|^\[external_agent_tool_(?:call|result)",
+    re.MULTILINE | re.IGNORECASE,
 )
 
 
@@ -155,21 +158,26 @@ def next_recall(recall, record, agent, role, clean):
     return recall or calls_memory(record, agent)
 
 
-def recalled_offsets(path, agent):
-    """Byte offset -> text of assistant messages that answer from memory or
-    narrate progress."""
-    offsets, recall, cwd, session = {}, False, "", ""
+def transcript_messages(path, agent):
+    """Byte offset -> {role, text, echo, control} for each text message, where
+    echo marks an answer from memory or progress narration."""
+    found, recall, cwd, session = {}, False, "", ""
     with path.open("rb") as stream:
         while True:
             byte_offset = stream.tell()
             record = read_record(stream)
             if record is None:
-                return offsets
+                return found
             cwd, session, role, text = parse(record, agent, cwd, session)
-            clean = text.strip() if isinstance(text, str) and not CONTROL_TEXT.search(text or "") else ""
+            text = text if isinstance(text, str) else ""
+            control = bool(CONTROL_TEXT.search(text))
+            clean = text.strip() if not control else ""
             recall = next_recall(recall, record, agent, role, clean)
-            if clean and role == "assistant" and (recall or narration(record)):
-                offsets[byte_offset] = redact(clean)
+            if role in ("user", "assistant") and text.strip():
+                found[byte_offset] = {
+                    "role": role, "text": redact(text.strip()), "control": control,
+                    "echo": bool(clean) and role == "assistant" and (recall or narration(record)),
+                }
 
 
 KEPT = "CREATE TABLE IF NOT EXISTS tidy_kept(memory_id INTEGER PRIMARY KEY)"
@@ -193,27 +201,34 @@ def tidy(store, apply=True):
             {"AND NOT EXISTS (SELECT 1 FROM tidy_kept WHERE memory_id=m.id)" if restored else ""}
             ORDER BY id"""
     ).fetchall()
-    hidden, kept, recalled, replacements = [], {}, {}, []
+    hidden, kept, transcripts, replacements = [], {}, {}, []
     for row in rows:
         reason = None
         source = (row["source"], row["agent"])
-        if source not in recalled:
+        if source not in transcripts:
             path = Path(row["source"])
             try:
-                recalled[source] = (recalled_offsets(path, row["agent"])
-                                    if path.is_file() and not path.is_symlink() else {})
+                transcripts[source] = (transcript_messages(path, row["agent"])
+                                       if path.is_file() and not path.is_symlink() else {})
             except OSError:
-                recalled[source] = {}
+                transcripts[source] = {}
         group = (row["project"], row["session"], row["source_session"])
-        answer = recalled[source].get(row["byte_offset"])
+        message = transcripts[source].get(row["byte_offset"])
+        explicit = message is not None and any(
+            " ".join(quote.split()) == row["text"]
+            for _, _, _, quote, _ in rules([{"role": message["role"], "text": message["text"]}]))
         parts = [part for line in prose_lines(row["text"]) for part in statements(line)]
         statement = " ".join(parts)
-        if answer is not None and not any(
-                " ".join(quote.split()) == row["text"]
-                for _, _, _, quote, _ in rules([{"role": "assistant", "text": answer}])):
+        if message is not None and message["control"]:
+            reason = "slash command or system notification"
+        elif message is not None and message["echo"] and not explicit:
             reason = "answer from memory or progress narration"
-        elif row["kind"] != "task" and not parts:
-            reason = "request or question"
+        elif (message is not None and message["role"] != "user" and not explicit
+              and row["kind"] != "failure"
+              and not (row["kind"] == "task" and row["state"] == "done")):
+            reason = "model pick from an agent reply"
+        elif not parts and not explicit:
+            reason = "request, question or pasted terminal output"
         elif row["kind"] != "task" and any(same_claim(earlier["text"], statement, loose=True)
                                            for earlier in kept.get(group, [])):
             reason = "repeat in one conversation"

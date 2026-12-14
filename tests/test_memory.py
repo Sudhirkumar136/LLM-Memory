@@ -336,7 +336,7 @@ class MemoryTest(unittest.TestCase):
         self.path.write_bytes(claude(
             self.project, "Use Postgres SKIP LOCKED: it needs no new service and the job "
             "commits with the order.\nDecision [email-queue]: Postgres SKIP LOCKED, not Redis.\n"
-            "Order emails are retried at most five times.", "assistant"))
+            "Order emails are retried at most five times."))
         model = Ollama("test-model")
         reply = {"memories": [{"source": 1, "kind": "decision", "key": "queue"},
                               {"source": 2, "kind": "note", "key": "retries"}]}
@@ -747,6 +747,44 @@ class MemoryTest(unittest.TestCase):
         self.assertFalse(same_claim(decision, "Understood, we’ll send password-reset emails "
                                     "through Amazon SES because security has already approved it."))
 
+    def test_model_takes_only_closures_and_failures_from_agent_replies(self):
+        self.path.write_bytes(
+            claude(self.project, "<command-name>/init</command-name>")
+            + claude(self.project, "me@mac app % python deploy.py --env uat")
+            + claude(self.project, "Deploys go through the uat bucket first.")
+            + claude(self.project, "I updated CLAUDE.md.\nThe deploy failed because theme.json "
+                     "lacks 8 colours.\nDecision [cdn]: CloudFront in front of S3", "assistant"))
+        model = Ollama("test-model")
+        reply = {"memories": [{"source": number, "kind": kind, "key": f"k{number}"}
+                              for number, kind in ((1, "decision"), (2, "decision"),
+                                                   (3, "failure"))]}
+        with patch.object(model, "identity", return_value="fixture"), patch.object(
+            model, "request", return_value={"message": {"content": json.dumps(reply)}},
+        ) as request:
+            self.capture(extract=model.extract)
+        sources = json.loads(request.call_args.args[1]["messages"][1]["content"])["sources"]
+        self.assertEqual([source["text"] for source in sources], [
+            "Deploys go through the uat bucket first.", "I updated CLAUDE.md.",
+            "The deploy failed because theme.json lacks 8 colours."])
+        rows = self.store.db.execute("SELECT kind, text FROM memory ORDER BY id").fetchall()
+        self.assertEqual(sorted(tuple(row) for row in rows), sorted([
+            ("decision", "CloudFront in front of S3"),
+            ("decision", "Deploys go through the uat bucket first."),
+            ("failure", "The deploy failed because theme.json lacks 8 colours.")]))
+
+    def test_agent_note_prose_and_tool_text_are_not_markers(self):
+        self.path.write_bytes(
+            claude(self.project, "Note: deploy.py has no uat env. Let me check.\n"
+                   "Note [deploy-env]: uat deploys need the mfl profile", "assistant")
+            + claude(self.project, "[external_agent_tool_result]\nNote [x]: copied tool output",
+                     "assistant")
+            + claude(self.project, "Note: the staging bucket is shared"))
+        self.capture()
+        rows = self.store.db.execute("SELECT key, text FROM memory ORDER BY id").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [
+            ("deploy-env", "uat deploys need the mfl profile"),
+            ("staging-bucket-shared", "the staging bucket is shared")])
+
     def test_long_lines_split_between_sentences(self):
         first = "Postgres polling handles the low volume easily. " * 6
         text = first + "BullMQ's extra throughput isn't worth running Redis."
@@ -786,7 +824,7 @@ class MemoryTest(unittest.TestCase):
         reasons = {item["id"]: item["reason"] for item in preview}
         self.assertEqual(reasons, {echo: "answer from memory or progress narration", first: "request after the statement",
                                    repeat: "repeat in one conversation",
-                                   request: "request or question"})
+                                   request: "request, question or pasted terminal output"})
         self.assertEqual(len(self.store.recover(project, limit=10)["decisions"]), 5)
         result = {item["id"]: item for item in tidy(self.store)}
         states = dict(self.store.db.execute("SELECT id, state FROM memory").fetchall())
