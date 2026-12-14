@@ -138,7 +138,11 @@ def calls_memory(record, agent):
 
 
 def narration(record):
-    """A Codex message the agent writes while it works, before its answer."""
+    """Text the agent writes while it works, before its answer: Codex marks it
+    phase 'commentary'; Claude Code text that leads into a tool call carries
+    stop_reason 'tool_use' (a final answer has 'end_turn')."""
+    if record.get("type") == "assistant":
+        return object_dict(record.get("message")).get("stop_reason") == "tool_use"
     payload = object_dict(record.get("payload"))
     item = object_dict(payload.get("item")) or payload
     return "commentary" in (payload.get("phase"), item.get("phase"))
@@ -210,7 +214,7 @@ def tidy(store, apply=True):
             reason = "answer from memory or progress narration"
         elif row["kind"] != "task" and not parts:
             reason = "request or question"
-        elif row["kind"] != "task" and any(same_claim(earlier["text"], statement)
+        elif row["kind"] != "task" and any(same_claim(earlier["text"], statement, loose=True)
                                            for earlier in kept.get(group, [])):
             reason = "repeat in one conversation"
         elif row["kind"] != "task" and " ".join(statement.split()) != row["text"]:
@@ -315,7 +319,7 @@ def ingest(store, path, agent, scope, extract, seen=None):
                 messages.append({"role": role, "text": clean[:MAX_TEXT], "offset": byte_offset,
                                  "project": project, "session": f"{agent}:{session}",
                                  "time": observed_time(record.get("timestamp"), fallback),
-                                 # Codex progress lines ("I'll look up ...") are
+                                 # Progress lines ("I'll look up ...") are
                                  # narration, not decisions.
                                  "recall": role == "assistant" and (recall or narration(record))})
                 if len(messages) >= MAX_MESSAGES:

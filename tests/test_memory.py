@@ -689,7 +689,7 @@ class MemoryTest(unittest.TestCase):
 
     def test_codex_progress_lines_and_restated_notes_are_not_new_memories(self):
         def every_reply(messages):
-            return rules(messages) + [(i, "note" if "Noted" in m["text"] else "decision", "", m["text"], False)
+            return rules(messages) + [(i, "note" if "Noted" in m["text"] else "decision", f"reply-{i}", m["text"], False)
                                       for i, m in enumerate(messages) if m["role"] == "assistant"]
 
         def codex_message(role, text, phase=None):
@@ -700,13 +700,52 @@ class MemoryTest(unittest.TestCase):
 
         self.path.write_bytes(
             line({"type": "session_meta", "payload": {"meta": {"cwd": str(self.project), "id": "codex-9"}}})
-            + codex_message("user", "We decided to keep invoices in S3 instead of the API disk.")
+            + codex_message("user", "We decided to store uploaded invoices in S3 with a 90-day "
+                            "lifecycle rule instead of keeping them on the API server disk, because "
+                            "the disk is not backed up.")
             + codex_message("assistant", "I'll look up the invoice storage decision.", "commentary")
-            + codex_message("assistant", "Noted: invoices stay in S3, not on the API disk.", "final_answer"))
+            + codex_message("assistant", "Noted: uploaded invoices go to S3 with a 90-day lifecycle "
+                            "rule, not the API server disk, since the disk isn't backed up.",
+                            "final_answer"))
         self.capture(agent="codex", extract=every_reply)
         rows = self.store.db.execute("SELECT kind, text FROM memory ORDER BY id").fetchall()
         self.assertEqual([tuple(row) for row in rows],
-                         [("decision", "keep invoices in S3 instead of the API disk.")])
+                         [("decision", "store uploaded invoices in S3 with a 90-day lifecycle rule "
+                                       "instead of keeping them on the API server disk, because the "
+                                       "disk is not backed up.")])
+
+    def test_claude_text_before_a_tool_call_is_narration(self):
+        def every_reply(messages):
+            return [(i, "decision", f"reply-{i}", m["text"], False)
+                    for i, m in enumerate(messages) if m["role"] == "assistant"]
+
+        def assistant(text, stop):
+            return line({"type": "assistant", "cwd": str(self.project), "sessionId": "claude-1",
+                         "message": {"role": "assistant", "stop_reason": stop,
+                                     "content": [{"type": "text", "text": text}]}})
+
+        self.path.write_bytes(claude(self.project, "Pick a queue.")
+                              + assistant("Backfill is running; checking the queue next.", "tool_use")
+                              + assistant("Emails go through a Postgres job table.", "end_turn"))
+        self.capture(extract=every_reply)
+        self.assertEqual([d["text"] for d in self.store.recover(str(self.project))["decisions"]],
+                         ["Emails go through a Postgres job table."])
+
+    def test_reply_that_drops_the_alternative_is_still_a_repeat(self):
+        decision = ("send password-reset emails through Amazon SES instead of SendGrid, "
+                    "because SES is already approved by security.")
+        with self.store.transaction():
+            first = self.remember("ses", decision, "codex:one", 1)
+            reply = self.remember("email-service", "Understood, we’ll send password-reset emails "
+                                  "through Amazon SES because security has already approved it.",
+                                  "codex:one", 2)
+            change = self.remember("switch", "Actually let's send password-reset emails through "
+                                   "SendGrid.", "codex:one", 3)
+        self.assertEqual(reply, first)
+        self.assertNotEqual(change, first)
+        # Across conversations the strict test still applies.
+        self.assertFalse(same_claim(decision, "Understood, we’ll send password-reset emails "
+                                    "through Amazon SES because security has already approved it."))
 
     def test_long_lines_split_between_sentences(self):
         first = "Postgres polling handles the low volume easily. " * 6

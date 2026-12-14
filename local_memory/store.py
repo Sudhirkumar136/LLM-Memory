@@ -196,7 +196,7 @@ class Store:
                    AND source_session=? AND state='active' ORDER BY id""",
                 (*group[:2], source_session),
             ):
-                if same_claim(earlier["text"], text):
+                if same_claim(earlier["text"], text, loose=True):
                     return earlier["id"]
 
         added = self.db.execute(

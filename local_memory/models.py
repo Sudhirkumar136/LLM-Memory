@@ -114,12 +114,22 @@ def _jaccard(a, b):
     return len(a & b) / len(a | b) if a or b else 1.0
 
 
-def same_claim(first, second):
+def same_claim(first, second, loose=False):
     """True when two statements record the same choice in different words.
 
     Two statements that pick opposite sides ("A, not B" and "B, not A") or the
-    same tool for a different purpose stay separate."""
+    same tool for a different purpose stay separate. loose is for two lines of
+    one conversation: a reply that confirms the choice without repeating the
+    rejected option ("Understood, we'll use SES") still matches "SES instead of
+    SendGrid"."""
     (chosen_a, rejected_a), (chosen_b, rejected_b) = claim(first), claim(second)
+    if loose and bool(rejected_a) != bool(rejected_b):
+        # The line without a contrast must contain the other's whole choice, in order.
+        full, other = (second, first) if rejected_a else (first, second)
+        choice = claim(other)[0]
+        words = topic_words(re.sub(r"[`*_>#]+", " ", full.casefold()))
+        return (len(choice) >= 3 and len(choice & words) / len(choice) >= 0.9
+                and _in_order(other, full) >= 0.9)
     if not chosen_a or not chosen_b or bool(rejected_a) != bool(rejected_b):
         return False
     if rejected_a and _jaccard(rejected_a, rejected_b) < 0.5:
