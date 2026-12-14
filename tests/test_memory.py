@@ -687,6 +687,27 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual([d["text"] for d in self.store.recover(str(self.project))["decisions"]],
                          ["second"])
 
+    def test_codex_progress_lines_and_restated_notes_are_not_new_memories(self):
+        def every_reply(messages):
+            return rules(messages) + [(i, "note" if "Noted" in m["text"] else "decision", "", m["text"], False)
+                                      for i, m in enumerate(messages) if m["role"] == "assistant"]
+
+        def codex_message(role, text, phase=None):
+            item = {"type": "message", "role": role, "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": text}]}
+            if phase:
+                item["phase"] = phase
+            return line({"type": "response_item", "payload": item})
+
+        self.path.write_bytes(
+            line({"type": "session_meta", "payload": {"meta": {"cwd": str(self.project), "id": "codex-9"}}})
+            + codex_message("user", "We decided to keep invoices in S3 instead of the API disk.")
+            + codex_message("assistant", "I'll look up the invoice storage decision.", "commentary")
+            + codex_message("assistant", "Noted: invoices stay in S3, not on the API disk.", "final_answer"))
+        self.capture(agent="codex", extract=every_reply)
+        rows = self.store.db.execute("SELECT kind, text FROM memory ORDER BY id").fetchall()
+        self.assertEqual([tuple(row) for row in rows],
+                         [("decision", "keep invoices in S3 instead of the API disk.")])
+
     def test_long_lines_split_between_sentences(self):
         first = "Postgres polling handles the low volume easily. " * 6
         text = first + "BullMQ's extra throughput isn't worth running Redis."

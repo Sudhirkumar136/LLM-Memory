@@ -187,13 +187,14 @@ class Store:
                     )
                 return item["id"]
 
-        if agent != "manual" and source_session:
+        if agent != "manual" and source_session and kind != "task":
             # One conversation often states a choice twice, for example a user line
             # and the reply that confirms it. Keep the first wording.
+            # Any non-task kind: the reply may file the user's decision as a note.
             for earlier in self.db.execute(
-                """SELECT id, text FROM memory WHERE project=? AND session=? AND kind=?
+                """SELECT id, text FROM memory WHERE project=? AND session=? AND kind!='task'
                    AND source_session=? AND state='active' ORDER BY id""",
-                (*group[:3], source_session),
+                (*group[:2], source_session),
             ):
                 if same_claim(earlier["text"], text):
                     return earlier["id"]
@@ -259,7 +260,7 @@ class Store:
         kept = []
         for row in rows:
             for hit, keeper in kept:
-                if (keeper["kind"] == row["kind"] and keeper["kind"] != "task"
+                if ("task" not in (keeper["kind"], row["kind"])
                         and keeper["project"] == row["project"]
                         and keeper["session"] == row["session"]
                         and same_claim(keeper["text"], row["text"])):

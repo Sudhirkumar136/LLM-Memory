@@ -137,6 +137,13 @@ def calls_memory(record, agent):
     return False
 
 
+def narration(record):
+    """A Codex message the agent writes while it works, before its answer."""
+    payload = object_dict(record.get("payload"))
+    item = object_dict(payload.get("item")) or payload
+    return "commentary" in (payload.get("phase"), item.get("phase"))
+
+
 def next_recall(recall, record, agent, role, clean):
     """Whether the agent is answering from memory after this record."""
     if clean and role == "user":
@@ -145,7 +152,8 @@ def next_recall(recall, record, agent, role, clean):
 
 
 def recalled_offsets(path, agent):
-    """Byte offset -> text of assistant messages that answer from memory."""
+    """Byte offset -> text of assistant messages that answer from memory or
+    narrate progress."""
     offsets, recall, cwd, session = {}, False, "", ""
     with path.open("rb") as stream:
         while True:
@@ -156,7 +164,7 @@ def recalled_offsets(path, agent):
             cwd, session, role, text = parse(record, agent, cwd, session)
             clean = text.strip() if isinstance(text, str) and not CONTROL_TEXT.search(text or "") else ""
             recall = next_recall(recall, record, agent, role, clean)
-            if clean and role == "assistant" and recall:
+            if clean and role == "assistant" and (recall or narration(record)):
                 offsets[byte_offset] = redact(clean)
 
 
@@ -192,7 +200,7 @@ def tidy(store, apply=True):
                                     if path.is_file() and not path.is_symlink() else {})
             except OSError:
                 recalled[source] = {}
-        group = (row["project"], row["session"], row["kind"], row["source_session"])
+        group = (row["project"], row["session"], row["source_session"])
         answer = recalled[source].get(row["byte_offset"])
         parts = [part for line in prose_lines(row["text"]) for part in statements(line)]
         statement = " ".join(parts)
@@ -307,7 +315,9 @@ def ingest(store, path, agent, scope, extract, seen=None):
                 messages.append({"role": role, "text": clean[:MAX_TEXT], "offset": byte_offset,
                                  "project": project, "session": f"{agent}:{session}",
                                  "time": observed_time(record.get("timestamp"), fallback),
-                                 "recall": recall and role == "assistant"})
+                                 # Codex progress lines ("I'll look up ...") are
+                                 # narration, not decisions.
+                                 "recall": role == "assistant" and (recall or narration(record))})
                 if len(messages) >= MAX_MESSAGES:
                     break
         if offset == start:
@@ -329,7 +339,8 @@ def ingest(store, path, agent, scope, extract, seen=None):
         candidates = rules(messages)
     TIMEOUTS.pop((source, start), None)
     if any(message["recall"] for message in messages):
-        # In a reply built from recalled memories, keep only explicit markers.
+        # In a reply built from recalled memories, or in progress narration,
+        # keep only explicit markers.
         explicit = {candidate[:4] for candidate in rules(messages)}
         candidates = [candidate for candidate in candidates
                       if not messages[candidate[0]]["recall"] or candidate[:4] in explicit]
